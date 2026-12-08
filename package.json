@@ -1,0 +1,28 @@
+{
+  "name": "magpie-portal-hub",
+  "version": "0.2.6",
+  "description": "本地服务隧道枢纽 —— 把 Magpie 网关通过 Cloudflare 隧道安全暴露到公网/LAN，集成请求观测、模型白名单、固定密钥、LAN 共享。让手机/外部 Agent/第三方客户端稳定接入本地 AI 服务。",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": ["index.mjs", "tunnel.mjs", "models.mjs", "keys.mjs", "proxy.mjs", "requests.mjs", "lan.mjs", "panel.mjs", "README.md", "assets/portal-hub.png", "assets/qrcode.js", "assets/architecture.svg", "assets/usage-card.png"],
+  "keywords": ["magpie", "opencode", "plugin", "provider", "cloudflare-tunnel", "lan", "gateway", "portal", "hub"],
+  "license": "MIT",
+  "author": "likou123",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/likou123/magpie-portal-hub.git"
+  },
+  "homepage": "https://github.com/likou123/magpie-portal-hub#readme",
+  "bugs": {
+    "url": "https://github.com/likou123/magpie-portal-hub/issues"
+  },
+  "magpie": {
+    "maxConcurrency": 1,
+    "name": "Portal Hub · 鹊枢",
+    "summary": {
+      "zh": "把 Magpie 本地模型通过 Cloudflare 隧道安全对外中转，带固定密钥、模型白名单与请求日志。",
+      "en": "Expose your local Magpie gateway over a secure Cloudflare tunnel with fixed keys, a model allowlist and request logs."
+    },
+    "icon": "https://raw.githubusercontent.com/likou123/magpie-portal-hub/main/assets/portal-hub.png"
+  }
+}

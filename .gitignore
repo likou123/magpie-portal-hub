@@ -1,0 +1,11 @@
+# 本地私有资料（文档 / 备份 / 个人素材）：整个目录不发布
+/ignored/
+
+# 通用忽略（不含任何具体私有文件名）
+node_modules/
+*.log
+*.bak
+*.bak-*
+.env
+.DS_Store
+Thumbs.db
