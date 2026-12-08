@@ -1,6 +1,6 @@
 {
   "name": "magpie-portal-hub",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "本地服务隧道枢纽 —— 把 Magpie 网关通过 Cloudflare 隧道安全暴露到公网/LAN，集成请求观测、模型白名单、固定密钥、LAN 共享。让手机/外部 Agent/第三方客户端稳定接入本地 AI 服务。",
   "type": "module",
   "main": "./index.mjs",
