@@ -14,7 +14,7 @@ import { spawn, execFile } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync, readFileSync, renameSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { join } from "node:path";
+import { join, delimiter } from "node:path";
 import os from "node:os";
 
 // ---------- 常量 ----------
@@ -34,11 +34,14 @@ const CF_TAG = process.env.PORTAL_HUB_CF_TAG || "portal-hub-tunnel.log";
 export const PROXY_PORT = Number(process.env.PORTAL_HUB_PROXY_PORT || 3486);
 export const PROXY_HOST = `http://127.0.0.1:${PROXY_PORT}`;
 
-const CF_CANDIDATES = [
-  "D:\\GLM\\cloudflared-tunnel\\cf.exe",
-  "D:\\GLM\\cloudflared-tunnel\\cloudflared.exe",
-  "cloudflared",
-];
+// cloudflared 查找顺序：PORTAL_HUB_CF_BIN → 一键安装目录 → PATH。
+// 不写死任何本机绝对路径，避免把维护者机器目录带进公开包。
+const CF_EXE = process.platform === "win32" ? "cloudflared.exe" : "cloudflared";
+export const CF_INSTALL_PATH = join(MAGPIE_CACHE, CF_EXE);
+// 国内访问 GitHub Releases 的加速前缀；可用 PORTAL_HUB_CF_PROXY 覆盖（留空=直连）
+export const CF_PROXY = process.env.PORTAL_HUB_CF_PROXY !== undefined
+  ? process.env.PORTAL_HUB_CF_PROXY
+  : "https://gh-proxy.org/";
 
 // 宿主 PATH 可能缺 System32\wbem，wmic 用绝对路径
 const WMIC = existsSync("C:\\Windows\\System32\\wbem\\WMIC.exe")
@@ -108,17 +111,42 @@ export function clearAllTimers() {
 
 // ---------- 小工具 ----------
 
-export function cfBin() {
-  // 测试/自定义：允许 env 指定 cloudflared 可执行文件
-  if (process.env.PORTAL_HUB_CF_BIN) return process.env.PORTAL_HUB_CF_BIN;
-  for (const p of CF_CANDIDATES) {
-    if (p.includes("\\") || p.includes("/")) {
+// 在 PATH 里找可执行文件；找不到返回 null（裸命令名直接交给 spawn 会得到
+// "Executable not found in $PATH"，既拿不到提示也无法事先判断）。
+function findOnPath(names) {
+  const dirs = String(process.env.PATH || "").split(delimiter);
+  for (const dir of dirs) {
+    if (!dir) continue;
+    for (const name of names) {
+      const p = join(dir, name);
       if (existsSync(p)) return p;
-    } else {
-      return p; // 裸命令名交给 PATH
     }
   }
   return null;
+}
+
+export function cfBin() {
+  const env = process.env.PORTAL_HUB_CF_BIN;
+  if (env) {
+    if (existsSync(env)) return env;
+    return null; // 显式指定却不存在：不要再猜，交给调用方报错
+  }
+  if (existsSync(CF_INSTALL_PATH)) return CF_INSTALL_PATH;
+  const names = process.platform === "win32"
+    ? ["cloudflared.exe", "cf.exe"]
+    : ["cloudflared"];
+  return findOnPath(names);
+}
+
+export function cfStatus() {
+  const bin = cfBin();
+  return {
+    available: !!bin,
+    path: bin || null,
+    installPath: CF_INSTALL_PATH,
+    platform: process.platform,
+    arch: process.arch,
+  };
 }
 
 function execCmd(bin, args) {

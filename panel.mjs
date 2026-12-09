@@ -12,12 +12,14 @@
 
 import { createServer } from "node:http";
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { createWriteStream, existsSync, readFileSync, mkdirSync, renameSync, rmSync, chmodSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 
-import { tunnelState, saveTunnelState, rawProbe, PROXY_PORT, stopTunnel } from "./tunnel.mjs";
+import { tunnelState, saveTunnelState, rawProbe, PROXY_PORT, stopTunnel, cfStatus, CF_INSTALL_PATH, CF_PROXY } from "./tunnel.mjs";
 import { getProxyStatus } from "./proxy.mjs";
 import { loadConfig, saveConfig, scanModels, ctxLabel } from "./models.mjs";
 import { listKeys, createKey, regenerateKey, renameKey, deleteKey, setKeyIcon } from "./keys.mjs";
@@ -75,6 +77,184 @@ export function panelUrl() {
   return panelState.port ? `http://127.0.0.1:${panelState.port}` : null;
 }
 
+// ---------- cloudflared 一键安装 ----------
+// 只下载 cloudflare/cloudflared 官方 release 资产，并用 GitHub API 返回的
+// sha256 digest 校验后才落盘到 ~/.cache/magpie。国内默认经 gh-proxy 加速，
+// 直连成功时优先直连；两种都失败才报错。
+const CF_RELEASE_API = process.env.PORTAL_HUB_CF_API ||
+  "https://api.github.com/repos/cloudflare/cloudflared/releases/latest";
+const CF_PROXY_PREFIX = CF_PROXY && !CF_PROXY.endsWith("/") ? CF_PROXY + "/" : CF_PROXY;
+
+const cfInstall = {
+  state: "idle", // idle | running | done | error
+  phase: "",
+  received: 0,
+  total: 0,
+  version: "",
+  error: "",
+  at: 0,
+};
+
+function cfSnapshot() {
+  let percent = 0;
+  if (cfInstall.total > 0) {
+    percent = Math.min(100, Math.round((cfInstall.received / cfInstall.total) * 100));
+  } else if (cfInstall.state === "done") {
+    percent = 100;
+  }
+  return {
+    state: cfInstall.state,
+    phase: cfInstall.phase,
+    received: cfInstall.received,
+    total: cfInstall.total,
+    percent: percent,
+    version: cfInstall.version,
+    error: cfInstall.error,
+    at: cfInstall.at,
+  };
+}
+
+function cfAssetName() {
+  const p = process.platform;
+  const a = process.arch;
+  if (p === "win32" && a === "x64") return "cloudflared-windows-amd64.exe";
+  if (p === "linux" && a === "x64") return "cloudflared-linux-amd64";
+  if (p === "linux" && a === "arm64") return "cloudflared-linux-arm64";
+  return null;
+}
+
+async function fetchJson(url, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(function () { ctrl.abort(); }, ms || 20000);
+  try {
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      headers: { "user-agent": "magpie-portal-hub", accept: "application/vnd.github+json" },
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchRelease() {
+  try {
+    return await fetchJson(CF_RELEASE_API, 15000);
+  } catch (e) {
+    if (!CF_PROXY_PREFIX) throw e;
+    return await fetchJson(CF_PROXY_PREFIX + CF_RELEASE_API, 25000);
+  }
+}
+
+async function downloadAsset(url, tmp) {
+  const ctrl = new AbortController();
+  let timer = setTimeout(function () { ctrl.abort(); }, 20000);
+  let ws = null;
+  try {
+    const res = await fetch(url, { signal: ctrl.signal, redirect: "follow" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    if (!res.body) throw new Error("下载流为空");
+    cfInstall.total = Number(res.headers.get("content-length") || 0) || cfInstall.total || 0;
+    cfInstall.received = 0;
+    clearTimeout(timer);
+    timer = setTimeout(function () { ctrl.abort(); }, 10 * 60 * 1000);
+
+    const hash = createHash("sha256");
+    ws = createWriteStream(tmp);
+    for await (const chunk of res.body) {
+      const buf = Buffer.from(chunk);
+      hash.update(buf);
+      cfInstall.received += buf.length;
+      if (!ws.write(buf)) await once(ws, "drain");
+    }
+    await new Promise(function (resolve, reject) {
+      ws.end(function (err) { if (err) reject(err); else resolve(); });
+    });
+    ws = null;
+    return hash.digest("hex");
+  } finally {
+    clearTimeout(timer);
+    if (ws) { try { ws.destroy(); } catch (e) {} }
+  }
+}
+
+async function runCfInstall() {
+  const assetName = cfAssetName();
+  if (!assetName) throw new Error("当前平台暂不支持一键安装，请手动安装 cloudflared");
+
+  cfInstall.state = "running";
+  cfInstall.phase = "获取版本信息";
+  cfInstall.received = 0;
+  cfInstall.total = 0;
+  cfInstall.version = "";
+  cfInstall.error = "";
+
+  const release = await fetchRelease();
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const asset = assets.find(function (a) { return a && a.name === assetName; });
+  if (!asset || !asset.browser_download_url) throw new Error("官方发布中未找到 " + assetName);
+
+  const want = String(asset.digest || "").replace(/^sha256:/i, "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(want)) throw new Error("官方发布未提供 SHA256 校验值，已停止安装");
+
+  cfInstall.version = release.tag_name || "";
+  cfInstall.total = Number(asset.size) || 0;
+  mkdirSync(MAGPIE_CACHE, { recursive: true });
+  const tmp = CF_INSTALL_PATH + ".download";
+  try { rmSync(tmp, { force: true }); } catch (e) {}
+
+  cfInstall.phase = "下载 cloudflared";
+  let got;
+  try {
+    got = await downloadAsset(asset.browser_download_url, tmp);
+  } catch (e) {
+    if (!CF_PROXY_PREFIX) throw e;
+    cfInstall.phase = "直连失败，改用加速站";
+    cfInstall.received = 0;
+    cfInstall.total = 0;
+    try { rmSync(tmp, { force: true }); } catch (e2) {}
+    got = await downloadAsset(CF_PROXY_PREFIX + asset.browser_download_url, tmp);
+  }
+
+  cfInstall.phase = "校验文件";
+  if (got !== want) {
+    try { rmSync(tmp, { force: true }); } catch (e) {}
+    throw new Error("SHA256 校验失败，已删除下载文件");
+  }
+
+  cfInstall.phase = "部署";
+  try { rmSync(CF_INSTALL_PATH, { force: true }); } catch (e) {}
+  renameSync(tmp, CF_INSTALL_PATH);
+  try { if (process.platform !== "win32") chmodSync(CF_INSTALL_PATH, 0o755); } catch (e) {}
+
+  cfInstall.state = "done";
+  cfInstall.phase = "安装完成";
+  cfInstall.at = Date.now();
+}
+
+function startCfInstall() {
+  if (cfInstall.state === "running") return { ok: false, error: "正在安装" };
+  cfInstall.state = "running";
+  cfInstall.phase = "准备中";
+  cfInstall.received = 0;
+  cfInstall.total = 0;
+  cfInstall.version = "";
+  cfInstall.error = "";
+  cfInstall.at = Date.now();
+
+  runCfInstall().catch(function (e) {
+    cfInstall.state = "error";
+    cfInstall.phase = "安装失败";
+    cfInstall.error = String((e && e.message) || e).slice(0, 300);
+    cfInstall.at = Date.now();
+    try { log("[portal-hub][cf-install] " + cfInstall.error); } catch (e2) {}
+    try { rmSync(CF_INSTALL_PATH + ".download", { force: true }); } catch (e3) {}
+  });
+
+  return { ok: true };
+}
+
 // ---------- API 路由 ----------
 
 async function handleApi(req, res, url) {
@@ -90,10 +270,23 @@ async function handleApi(req, res, url) {
         restarts: tunnelState.restarts, lastProbeOk: tunnelState.lastProbeOk, lastChange: tunnelState.lastChange,
       },
       proxy: getProxyStatus(),
+      cf: cfStatus(),
+      install: cfSnapshot(),
       lan: getLanStatus(),
       config: { permanentDomain: cfg.permanentDomain, enforceWhitelist: cfg.enforceWhitelist },
       keys: listKeys(),
     });
+  }
+
+  // cloudflared 一键安装
+  if (method === "GET" && p === "/api/cloudflared") {
+    return json(res, Object.assign({}, cfStatus(), { install: cfSnapshot() }));
+  }
+  if (method === "POST" && p === "/api/cloudflared/install") {
+    return json(res, startCfInstall());
+  }
+  if (method === "GET" && p === "/api/cloudflared/install/status") {
+    return json(res, cfSnapshot());
   }
 
   // 模型扫描
@@ -225,488 +418,1684 @@ function readJsonBody(req) {
 
 function pageHtml() {
   return `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
+<html lang="zh-CN" data-theme="light"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <link rel="icon" type="image/png" href="/icon.png">
 <title>Portal Hub · 鹊枢</title>
+<script>
+(function(){try{var s=localStorage.getItem("ph-theme");var d=s?s==="dark":window.matchMedia("(prefers-color-scheme: dark)").matches;document.documentElement.setAttribute("data-theme",d?"dark":"light");}catch(e){}})();
+</script>
 <style>
-  :root { --bg:#f5f5f7; --card:#fff; --text:#1d1d1f; --sub:#6e6e73; --line:#e5e5ea;
-          --ok:#34c759; --bad:#ff3b30; --accent:#0a6cff; --chip:#f0f0f2; }
-  * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text);
-         font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif; }
-  .wrap { max-width:960px; margin:0 auto; padding:20px 16px 36px; }
-  header { display:flex; align-items:center; gap:12px; margin-bottom:16px; }
-  header img { width:52px; height:52px; border-radius:12px; object-fit:contain; }
-  h1 { font-size:20px; margin:0; }
-  .sub { color:var(--sub); font-size:12px; }
-  h2 { font-size:15px; margin:0 0 8px; }
-  .card { background:var(--card); border-radius:14px; padding:14px 16px; margin-bottom:12px;
-          box-shadow:0 1px 3px rgba(0,0,0,.06); }
-  .row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
-  .dot { width:9px; height:9px; border-radius:50%; background:var(--bad); flex:none; }
-  .dot.ok { background:var(--ok); }
-  .mono { font-family:ui-monospace,Consolas,monospace; font-size:12.5px;
-          background:var(--chip); border-radius:6px; padding:3px 8px; word-break:break-all; }
-  .muted { color:var(--sub); font-size:12px; }
-  button { border:1px solid var(--line); background:#fff; border-radius:8px;
-           padding:5px 12px; font-size:12.5px; cursor:pointer; }
-  button:hover { background:var(--chip); }
-  button:disabled { opacity:.55; cursor:default; }
-  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
-  button.primary:disabled { background:var(--chip); color:var(--sub); border-color:var(--line); }
-  input[type=text] { border:1px solid var(--line); border-radius:8px; padding:6px 10px;
-           font-size:13px; flex:1; min-width:160px; }
-  .qr { background:#fff; padding:6px; border-radius:10px; border:1px solid var(--line);
-        display:inline-block; }
-  .qr svg { width:116px; height:116px; display:block; }
-  table { width:100%; border-collapse:collapse; font-size:12.5px; }
-  th,td { text-align:left; padding:5px 6px; border-bottom:1px solid var(--line); }
-  th { color:var(--sub); font-weight:500; }
-  #keys-table { table-layout:fixed; }
-  #keys-table th:nth-child(1), #keys-table td:nth-child(1) { width:38px; }
-  #keys-table th:nth-child(2) { width:22%; }
-  #keys-table th:nth-child(3) { width:40%; }
-  #keys-table th:nth-child(4) { width:64px; }
-  #keys-table th:last-child, #keys-table td:last-child { text-align:right; white-space:nowrap; }
-  .st { font-weight:600; }
-  .st.s2,.st.s3 { color:var(--ok); } .st.s4,.st.s5 { color:#b25000; }
-  .toggle { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
-  .toggle button { border:0; border-radius:0; padding:5px 14px; }
-  .toggle button.on { background:var(--accent); color:#fff; }
-  .badges { display:inline-flex; gap:4px; }
-  .badge { font-size:10.5px; padding:1px 6px; border-radius:8px; background:var(--chip); color:var(--sub); }
-  .badge.free { color:var(--ok); }
-  .mgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:8px; }
-  .mitem { display:flex; align-items:center; gap:8px; padding:6px 10px; border:1px solid var(--line);
-           border-radius:10px; cursor:pointer; }
-  .mitem.sel { border-color:var(--accent); background:#f0f6ff; }
-  .mitem .nm { flex:1; min-width:0; font-size:12px; line-height:1.35; white-space:nowrap;
-               overflow:hidden; text-overflow:ellipsis; }
-  .mitem .nm .prov { color:var(--sub); }
-  .mfilters { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
-  #t-meta { margin-top:6px; }
-  #t-base-wrap { margin-top:10px; }
-  .tunnel-grid { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:14px;
-                 align-items:stretch; margin-top:0; }
-  .tunnel-grid > .qr { align-self:start; position:relative; left:-50px; top:-25px; z-index:2; }
-  .tunnel-grid .row { margin-top:6px; }
-  .kicon { display:inline-block; width:32px; height:32px; border-radius:7px;
-           object-fit:contain; background:var(--chip); border:1px solid var(--line);
-           vertical-align:middle; }
-  .log { display:flex; flex-direction:column; gap:8px; max-height:420px;
-         overflow-y:auto; padding-right:6px; }
-  .log::-webkit-scrollbar { width:8px; }
-  .log::-webkit-scrollbar-thumb { background:var(--line); border-radius:4px; }
-  .log-head { justify-content:space-between; align-items:center; margin-bottom:8px; }
-  .logrow { border-bottom:1px solid var(--line); padding-bottom:8px; }
-  .logrow:last-child { border-bottom:0; padding-bottom:0; }
-  .logline { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; font-size:12.5px; }
-  .logline .lt { color:var(--sub); font-variant-numeric:tabular-nums; }
-  .logline .lk { font-weight:600; }
-  .logline .lm { background:none; padding:0; }
-  .logmeta { color:var(--sub); font-size:11.5px; margin-top:2px; word-break:break-all; }
-  .modal-backdrop { position:fixed; inset:0; background:rgba(0,0,0,.38); display:flex;
-                    align-items:center; justify-content:center; padding:20px; z-index:20; }
-  .modal-backdrop[hidden] { display:none; }
-  .modal { background:#fff; border-radius:14px; padding:18px 20px; width:min(540px,100%);
-           box-shadow:0 12px 40px rgba(0,0,0,.22); }
-  .modal h3 { margin:0 0 8px; font-size:16px; }
-  .secret-box { margin:12px 0; padding:10px 12px; font-size:12.5px; line-height:1.7;
-                border:1px dashed var(--line); background:var(--chip); border-radius:8px;
-                word-break:break-all; }
-  .toast { position:fixed; left:50%; bottom:24px; transform:translate(-50%,10px);
-           background:rgba(29,29,31,.92); color:#fff; padding:9px 14px; border-radius:10px;
-           font-size:12.5px; opacity:0; pointer-events:none; transition:.18s; z-index:40;
-           max-width:80%; word-break:break-all; }
-  .toast.show { opacity:1; transform:translate(-50%,0); }
-</style></head>
-<body><div class="wrap">
-<header>
-  <img src="/icon.png" alt="Portal Hub">
-  <div>
-    <h1>Portal Hub · 鹊枢</h1>
-    <div class="sub">magpie-portal-hub · 本地服务隧道枢纽</div>
-  </div>
-</header>
 
-<!-- ① 隧道 -->
-<div class="card">
-  <h2><span class="dot" id="t-dot"></span> 隧道</h2>
-  <div class="tunnel-grid">
-    <div>
-      <div class="row">
-        <span class="mono" id="t-url">…</span>
-        <button data-copy-target="t-url">复制</button>
-        <button id="t-probe">立即探测</button>
-        <span class="muted" id="t-mode"></span>
-      </div>
-      <div class="muted" id="t-meta">…</div>
-      <div class="row" id="t-base-wrap">
-        <span class="muted">调用地址（OpenAI 兼容）</span>
-        <span class="mono" id="t-base">…</span>
-        <button data-copy-target="t-base">复制</button>
-      </div>
-      <div class="muted" style="margin-top:12px">永久域名（留空则用临时隧道）</div>
-      <div class="row" style="margin-top:6px">
-        <input type="text" id="pd-input" placeholder="https://your-domain.com">
-        <button class="primary" id="pd-save">保存并激活</button>
-        <button id="pd-clear">改用临时隧道</button>
-      </div>
+/* ---------- 设计令牌：参考 Magpie 的语义命名与派生规则 ---------- */
+:root {
+  --accent: #4f46e5;
+  --accent-ink: #ffffff;
+
+  --bg-raw: #f4f4f6;
+  --card-raw: #ffffff;
+  --pill-raw: #ededf2;
+
+  --bg: var(--bg-raw);
+  --card: var(--card-raw);
+  --pill: var(--pill-raw);
+  --pill-hover: #e5e5ec;
+
+  --fg: #1b1b21;
+  --fg-2: #3c3c46;
+  --muted: #6c6c78;
+
+  --line: #e4e4ea;
+  --line-2: #d2d2db;
+
+  --pop-bg: #ffffff;
+  --shadow: 0 16px 48px rgba(20, 20, 32, 0.18);
+
+  --ok: #15803d;
+  --ok-soft: #e8f6ed;
+  --warn: #b45309;
+  --warn-soft: #fbf0e1;
+  --danger: #b91c1c;
+  --danger-soft: #fdecec;
+
+  --code-font: ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+  --ui-font: -apple-system, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+  :root {
+    --bg: color-mix(in srgb, var(--accent) 5%, var(--bg-raw));
+    --card: color-mix(in srgb, var(--accent) 5%, var(--card-raw));
+    --pill: color-mix(in srgb, var(--accent) 5%, var(--pill-raw));
+    --sel: color-mix(in srgb, var(--accent) 11%, transparent);
+    --mark: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+}
+
+:root[data-theme="dark"] {
+  --accent: #8b84ff;
+  --accent-ink: #14141a;
+
+  --bg-raw: #1a1a1e;
+  --card-raw: #232327;
+  --pill-raw: #2e2e34;
+
+  --bg: var(--bg-raw);
+  --card: var(--card-raw);
+  --pill: var(--pill-raw);
+  --pill-hover: #383840;
+
+  --fg: #f2f2f5;
+  --fg-2: #c7c7d0;
+  --muted: #9a9aa6;
+
+  --line: #34343c;
+  --line-2: #42424c;
+
+  --pop-bg: #2a2a31;
+  --shadow: 0 20px 56px rgba(0, 0, 0, 0.55);
+
+  --ok: #4ade80;
+  --ok-soft: rgba(74, 222, 128, 0.12);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.12);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.12);
+}
+
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+  :root[data-theme="dark"] {
+    --bg: color-mix(in srgb, var(--accent) 8%, var(--bg-raw));
+    --card: color-mix(in srgb, var(--accent) 8%, var(--card-raw));
+    --pill: color-mix(in srgb, var(--accent) 8%, var(--pill-raw));
+    --sel: color-mix(in srgb, var(--accent) 20%, transparent);
+    --mark: color-mix(in srgb, var(--accent) 26%, transparent);
+  }
+}
+
+/* ---------- 基础 ---------- */
+* { box-sizing: border-box; }
+
+html, body { min-height: 100%; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.55 var(--ui-font);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+h1, h2, h3, p { margin: 0; }
+
+a { color: var(--accent); text-decoration: none; }
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+::selection { background: var(--mark); }
+
+/* ---------- 布局 ---------- */
+.wrap {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 20px 16px 36px;
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.logo {
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+  object-fit: contain;
+  background: var(--card);
+  border: 1px solid var(--line);
+  padding: 4px;
+  flex: none;
+}
+
+.titles { min-width: 0; }
+
+.titles h1 {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+}
+
+.titles .sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.top-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* cloudflared 缺失提示 */
+.notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--line));
+  border-radius: 14px;
+  background: var(--card);
+  background: color-mix(in srgb, var(--accent) 7%, var(--card));
+}
+
+.notice[hidden] { display: none; }
+
+.notice-main { min-width: 0; }
+.notice-main strong { display: block; font-size: 13px; font-weight: 600; margin-bottom: 3px; }
+.notice-main p { color: var(--fg-2); font-size: 11.5px; line-height: 1.6; }
+
+.notice-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* 安装进度 */
+.cf-progress {
+  height: 6px;
+  margin: 14px 0 8px;
+  border-radius: 3px;
+  background: var(--pill);
+  overflow: hidden;
+}
+
+.cf-progress span {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent);
+  transition: width 200ms var(--ease);
+}
+
+.cf-meta {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  word-break: break-all;
+}
+
+/* ---------- 卡片 ---------- */
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 14px 16px 12px;
+  margin-bottom: 14px;
+}
+
+/* 卡片头：指示灯 / 标题 / 铭牌共用同一条中线 */
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 20px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.card-head h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 20px;
+  line-height: 20px;
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.card-head .spacer { margin-left: auto; }
+
+/* ---------- 基础组件 ---------- */
+.dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2.5px;
+  background: var(--muted);
+  flex: none;
+}
+
+.dot.ok { background: var(--ok); }
+.dot.warn { background: var(--warn); }
+.dot.bad { background: var(--danger); }
+
+.badge .dot { background: currentColor; }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 10px;
+  background: var(--pill);
+  color: var(--fg-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.badge.ok { color: var(--ok); background: var(--ok-soft); }
+.badge.warn { color: var(--warn); background: var(--warn-soft); }
+.badge.bad { color: var(--danger); background: var(--danger-soft); }
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  line-height: 1;
+  padding: 0 7px;
+  border-radius: 4px;
+  background: var(--pill);
+  color: var(--muted);
+  font-family: var(--code-font);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.tag.accent { background: var(--mark); color: var(--accent); }
+
+/* v2：铭牌文字在数学居中基础上再下移 1px（padding 2px + 内容区半高，净位移 1px） */
+#tunnelModeTag { padding-top: 2px; padding-bottom: 0; }
+
+.mono {
+  font-family: var(--code-font);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.muted { color: var(--muted); }
+
+.hint {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.label {
+  display: block;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  margin-bottom: 5px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stack { display: flex; flex-direction: column; gap: 12px; }
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 140ms var(--ease), border-color 140ms var(--ease), opacity 140ms var(--ease);
+}
+
+.btn:hover { background: var(--pill-hover); }
+.btn:active { transform: translateY(0.5px); }
+.btn:disabled { opacity: 0.55; cursor: default; }
+
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.btn.primary:hover { filter: brightness(1.06); }
+
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--fg-2);
+}
+
+.btn.ghost:hover { background: var(--pill); }
+
+.btn.icon {
+  width: 28px;
+  padding: 0;
+  color: var(--muted);
+}
+
+.btn.icon:hover { color: var(--fg); }
+
+/* 隧道区六个操作按钮：统一 90×28，与「立即探测」同规格 */
+.btn.act {
+  width: 90px;
+  padding: 0 6px;
+}
+
+.i {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+input[type="text"] {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  min-width: 0;
+  flex: 1 1 180px;
+  transition: border-color 140ms var(--ease);
+}
+
+input[type="text"]::placeholder { color: var(--muted); }
+input[type="text"]:hover { border-color: var(--fg-2); }
+
+input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  flex: none;
+  margin: 0;
+}
+
+.url-box {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+  max-width: 100%;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--pill);
+  font-family: var(--code-font);
+  font-size: 12px;
+  line-height: 28px;
+  word-break: break-all;
+}
+
+/* 开关：28×16 轨道、12×12 拇指、内缩 2px */
+.switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.switch input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+
+.switch .track {
+  position: relative;
+  width: 28px;
+  height: 16px;
+  border-radius: 8px;
+  background: var(--line-2);
+  transition: background 160ms var(--ease);
+}
+
+.switch .thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 160ms var(--ease);
+}
+
+.switch input:checked + .track { background: var(--accent); }
+.switch input:checked + .track .thumb { transform: translateX(12px); }
+.switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 分段控件 */
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.seg button {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: var(--fg-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+
+.seg button + button { border-left: 1px solid var(--line-2); }
+.seg button.on { background: var(--mark); color: var(--accent); font-weight: 600; }
+
+/* 快捷筛选 pill */
+.chip {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 13px;
+  background: transparent;
+  color: var(--fg-2);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 140ms var(--ease);
+}
+
+.chip:hover { background: var(--pill); }
+
+/* ---------- 隧道 ---------- */
+.tunnel-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: stretch;
+}
+
+.tunnel-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.meta {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.field-block { display: flex; flex-direction: column; gap: 6px; }
+
+/* 值 + 操作：两列栅格，值列统一拉伸、操作列固定宽度右对齐 */
+.line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 212px;
+  gap: 8px;
+  align-items: center;
+}
+
+.line > .url-box {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.line input[type="text"] {
+  width: 100%;
+  flex: none;
+}
+
+.line input[readonly] {
+  background: var(--pill);
+  border-color: transparent;
+  color: var(--fg-2);
+  cursor: default;
+}
+
+.line input[readonly]:hover { border-color: transparent; }
+
+.line .acts {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+}
+
+/* QR 落在右侧中段：与操作列留出间距，不压按钮 */
+.qr-wrap {
+  align-self: center;
+  position: relative;
+  z-index: 2;
+}
+
+.qr {
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #ffffff;
+  display: inline-block;
+}
+
+.qr svg { width: 116px; height: 116px; display: block; }
+
+/* ---------- 表格 ---------- */
+.tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+#keys-table { table-layout: fixed; }
+
+.tbl th {
+  text-align: left;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.tbl td {
+  padding: 9px 8px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+
+.tbl tr:last-child td { border-bottom: 0; }
+.tbl td.num, .tbl th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.tbl td.actions { text-align: right; white-space: nowrap; }
+.tbl td.actions .btn { height: 26px; padding: 0 8px; font-size: 11.5px; }
+
+.table-wrap { overflow-x: auto; }
+
+.kname {
+  font-weight: 500;
+  cursor: pointer;
+  border-bottom: 1px dotted var(--line-2);
+}
+
+.kname:hover { color: var(--accent); }
+
+.kicon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--pill);
+  color: var(--fg-2);
+  font-size: 12px;
+  font-weight: 600;
+  flex: none;
+}
+
+.kicon.a { background: var(--mark); color: var(--accent); }
+
+/* ---------- 供应商列表 ---------- */
+.filters { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+
+.mgrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px;
+}
+
+.mitem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  cursor: pointer;
+  transition: background 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.mitem:hover { background: var(--pill); }
+.mitem.sel { border-color: var(--accent); background: var(--sel); }
+
+.mname {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mname .prov { color: var(--muted); }
+
+.badges { display: inline-flex; gap: 4px; flex: none; }
+
+.btag {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--pill);
+  color: var(--fg-2);
+  font-family: var(--code-font);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.btag.free { background: var(--ok-soft); color: var(--ok); }
+.btag.ctx { background: var(--pill); }
+
+/* ---------- 日志 ---------- */
+.log-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.log-toolbar .spacer { margin-left: auto; }
+
+.stats { display: flex; gap: 22px; margin: 2px 0 12px; flex-wrap: wrap; }
+
+.stat b {
+  display: block;
+  font-size: 28px;
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.stat span { font-size: 11px; color: var(--muted); }
+
+.log {
+  max-height: 420px;
+  overflow-y: auto;
+  padding-right: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-2) transparent;
+}
+
+.log::-webkit-scrollbar { width: 8px; }
+.log::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 4px; }
+.log::-webkit-scrollbar-track { background: transparent; }
+
+.logrow { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.logrow:last-child { border-bottom: 0; }
+
+.logline {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.lt { color: var(--muted); font-variant-numeric: tabular-nums; }
+.lk { font-weight: 600; }
+.lm { font-family: var(--code-font); font-size: 11.5px; }
+.ld { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11.5px; }
+
+.st { font-weight: 600; font-variant-numeric: tabular-nums; }
+.st.s2 { color: var(--ok); }
+.st.s3 { color: var(--fg-2); }
+.st.s4 { color: var(--warn); }
+.st.s5 { color: var(--danger); }
+
+.logmeta {
+  color: var(--muted);
+  font-size: 11px;
+  margin-top: 3px;
+  word-break: break-all;
+}
+
+/* ---------- 弹窗 / Toast ---------- */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.38);
+}
+
+.modal-backdrop[hidden] { display: none; }
+
+.modal {
+  width: min(560px, 100%);
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--pop-bg);
+  box-shadow: var(--shadow);
+}
+
+.modal h3 { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+
+.secret-box {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-2);
+  border-radius: 8px;
+  background: var(--pill);
+  font-family: var(--code-font);
+  font-size: 12.5px;
+  line-height: 1.7;
+  word-break: break-all;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+/* hidden 属性是 UA 样式，会被上面的 display:flex / .btn 的 display 覆盖 */
+.modal-actions[hidden], .btn[hidden] { display: none; }
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  z-index: 50;
+  max-width: 80%;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: rgba(24, 24, 32, 0.92);
+  color: #ffffff;
+  font-size: 12.5px;
+  word-break: break-all;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, 8px);
+  transition: opacity 160ms var(--ease), transform 160ms var(--ease);
+}
+
+.toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+.foot {
+  margin-top: 18px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* ---------- 响应式 ---------- */
+@media (max-width: 720px) {
+  .tunnel-grid { grid-template-columns: 1fr; }
+  .tunnel-main { padding-right: 0; }
+  .qr-wrap { position: static; justify-self: center; }
+  .line { grid-template-columns: 1fr; }
+  .line .acts { justify-content: flex-end; }
+  .card > .row { justify-content: flex-end; }
+  .top-actions { margin-left: 0; width: 100%; }
+  .stats { gap: 16px; }
+  .stat b { font-size: 24px; }
+}
+
+@media (max-width: 480px) {
+  .wrap { padding: 14px 10px 28px; }
+  .card { padding: 12px 12px 10px; }
+  .tbl th:nth-child(1), .tbl td:nth-child(1) { display: none; }
+  .tbl td.actions .btn { padding: 0 6px; }
+  .logline { gap: 6px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <img class="logo" src="/icon.png" alt="Portal Hub 图标">
+    <div class="titles">
+      <h1>Portal Hub · 鹊枢</h1>
+      <div class="sub">magpie-portal-hub · 本地服务隧道枢纽</div>
     </div>
-    <div class="qr" id="t-qr"></div>
-  </div>
-</div>
-
-<!-- ② 固定密钥 -->
-<div class="card">
-  <h2>固定密钥</h2>
-  <div class="row" style="margin-bottom:10px">
-    <input type="text" id="k-name" placeholder="新客户端名称（如 手机/DSH）">
-    <button class="primary" id="k-create">签发新密钥</button>
-  </div>
-  <div class="muted" style="margin-bottom:8px">客户端带此密钥访问隧道；密钥仅在创建/重新生成时显示一次，请立即复制保存。列表只显示掩码，重新生成会使旧密钥立即失效。</div>
-  <table id="keys-table"><thead><tr><th style="width:38px"></th><th>名称</th><th>密钥</th><th>调用</th><th></th></tr></thead>
-  <tbody id="keys"></tbody></table>
-</div>
-
-<!-- ③ 供应商列表 -->
-<div class="card">
-  <h2>供应商列表</h2>
-  <div class="muted" style="margin:-2px 0 10px;line-height:1.7">
-    勾选允许外部调用的模型，未勾选的请求会被反代直接拒绝（403）。
-    Magpie 供应商卡片中的「只允许免费模型 / 只允许路由组」开关会在此基础上进一步收窄。
-    列表已显示完整 provider/model ID，客户端配置时直接照抄。
-  </div>
-  <div class="row" style="margin-bottom:10px">
-    <span class="muted">勾选允许走本隧道的模型；</span>
-    <label class="muted"><input type="checkbox" id="enforce"> 强制白名单（关=放行全部）</label>
-    <button id="m-save" class="primary">保存</button>
-    <span class="muted" id="m-msg"></span>
-  </div>
-  <div class="mfilters">
-    <button data-mf="all">全选</button>
-    <button data-mf="none">全不选</button>
-    <button data-mf="free">只选免费</button>
-  </div>
-  <div class="mgrid" id="models">加载中…</div>
-</div>
-
-<!-- ④ 局域网共享 -->
-<div class="card">
-  <h2>局域网共享</h2>
-  <div class="row">
-    <span class="muted">总开关</span>
-    <div class="toggle">
-      <button id="lan-off">关闭</button><button id="lan-on">开启</button>
+    <div class="top-actions">
+      <span class="badge" id="runBadge"><i class="dot" id="runDot"></i><span id="runText">运行中</span></span>
+      <button class="btn ghost icon" id="themeBtn" type="button" aria-label="切换主题" title="切换主题">
+        <svg class="i" aria-hidden="true"><use href="#i-theme"></use></svg>
+      </button>
     </div>
-    <span class="muted" id="lan-state"></span>
-  </div>
-  <div class="muted" id="lan-note" style="margin-top:6px"></div>
-  <div style="margin-top:12px">
-    <div class="muted">LAN 地址（OpenAI 兼容）</div>
-    <div class="row" style="margin-top:4px"><span class="mono" id="lan-url">…</span>
-      <button data-copy-target="lan-url">复制</button></div>
-  </div>
-  <div style="margin-top:12px">
-    <div class="muted">网关密钥</div>
-    <div class="row" style="margin-top:4px">
-      <input type="text" id="lan-key-input" placeholder="留空生成随机密钥">
-      <button id="lan-key-set">设置</button>
-      <button data-copy-secret="lan">复制当前</button>
+  </header>
+
+  <div class="notice" id="cfNotice" hidden>
+    <div class="notice-main">
+      <strong>未检测到 cloudflared</strong>
+      <p>临时隧道需要 cloudflared。可以改用永久域名，或在这里一键安装（自动下载并部署，约 56 MB）。</p>
     </div>
-    <div class="muted" id="lan-key-masked"></div>
+    <div class="notice-actions">
+      <button class="btn" type="button" id="cfUseDomain">使用永久域名</button>
+      <button class="btn primary" type="button" id="cfInstall">一键安装 cloudflared</button>
+    </div>
   </div>
-  <div style="margin-top:12px">
-    <div class="muted">加入链接</div>
-    <div class="row" style="margin-top:4px"><span class="mono" id="lan-join">…</span>
-      <button data-copy-target="lan-join">复制</button></div>
-    <div class="muted" id="lan-join-note"></div>
-  </div>
-  <div class="muted" id="lan-allow" style="margin-top:10px"></div>
+
+  <main>
+
+    <!-- ① 隧道 -->
+    <section class="card" aria-labelledby="h-tunnel">
+      <div class="card-head">
+        <h2 id="h-tunnel"><i class="dot" id="t-dot"></i>隧道</h2>
+        <span class="tag" id="tunnelModeTag">临时隧道</span>
+      </div>
+
+      <div class="tunnel-grid">
+        <div class="tunnel-main">
+          <div class="meta" id="t-meta">…</div>
+
+          <div class="line">
+            <span class="url-box" id="t-url">…</span>
+            <div class="acts">
+              <button class="btn act" type="button" data-copy>
+                <svg class="i" aria-hidden="true"><use href="#i-copy"></use></svg>复制地址
+              </button>
+              <button class="btn act" type="button" id="t-probe">
+                <svg class="i" aria-hidden="true"><use href="#i-probe"></use></svg>立即探测
+              </button>
+            </div>
+          </div>
+
+          <div class="field-block">
+            <span class="label">调用地址（OpenAI 兼容）</span>
+            <div class="line">
+              <span class="url-box" id="t-base">…</span>
+              <div class="acts">
+                <button class="btn act" type="button" data-copy>
+                  <svg class="i" aria-hidden="true"><use href="#i-copy"></use></svg>复制地址
+                </button>
+                <button class="btn act" type="button" data-refresh="probe">
+                  <svg class="i" aria-hidden="true"><use href="#i-reload"></use></svg>刷新地址
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="field-block">
+            <span class="label">永久域名（留空则用临时隧道）</span>
+            <div class="line">
+              <input type="text" id="pd-input" placeholder="https://your-domain.com" aria-label="永久域名">
+              <div class="acts">
+                <button class="btn act" type="button" id="pd-save">启用永久隧道</button>
+                <button class="btn act" type="button" id="pd-clear">改用临时隧道</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="qr-wrap" id="t-qr-wrap">
+          <div class="qr" id="t-qr" aria-label="隧道地址二维码"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ② 固定密钥 -->
+    <section class="card" aria-labelledby="h-keys">
+      <div class="card-head">
+        <h2 id="h-keys">固定密钥</h2>
+        <span class="muted" style="font-size:11px">每个密钥 = 一个客户端身份</span>
+      </div>
+
+      <div class="row" style="margin-bottom:10px">
+        <input type="text" id="k-name" placeholder="新客户端名称（如 手机 / DSH）" aria-label="新客户端名称">
+        <button class="btn primary" type="button" id="k-create">
+          <svg class="i" aria-hidden="true"><use href="#i-key"></use></svg>签发新密钥
+        </button>
+      </div>
+
+      <p class="hint" style="margin-bottom:8px">密钥仅在创建 / 重新生成时显示一次；列表只显示头尾掩码，重新生成会使旧密钥立即失效。</p>
+
+      <div class="table-wrap">
+        <table class="tbl" id="keys-table">
+          <thead>
+            <tr>
+              <th style="width:38px"></th>
+              <th style="width:22%">名称</th>
+              <th style="width:40%">密钥</th>
+              <th class="num" style="width:64px">调用</th>
+              <th class="actions" style="width:180px"></th>
+            </tr>
+          </thead>
+          <tbody id="keys"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ③ 供应商列表 -->
+    <section class="card" aria-labelledby="h-models">
+      <div class="card-head">
+        <h2 id="h-models">供应商列表</h2>
+        <span class="spacer"></span>
+        <label class="row" style="gap:6px;cursor:pointer">
+          <span class="muted" style="font-size:11px">强制白名单</span>
+          <span class="switch">
+            <input type="checkbox" id="enforce" aria-label="强制白名单">
+            <span class="track"><span class="thumb"></span></span>
+          </span>
+        </label>
+        <button class="btn primary" type="button" id="m-save">保存</button>
+        <span class="muted" id="m-msg" style="font-size:11px"></span>
+      </div>
+
+      <p class="hint" style="margin-bottom:6px">
+        勾选允许外部调用的模型，未勾选的请求会被反代直接拒绝（403）。
+        Magpie 供应商卡片中的「只允许免费模型 / 只允许路由组」会在此基础上进一步收窄。
+        列表显示完整 provider/model ID，客户端配置时直接照抄。
+      </p>
+
+      <div class="filters">
+        <button class="chip" type="button" data-mf="all">全选</button>
+        <button class="chip" type="button" data-mf="none">全不选</button>
+        <button class="chip" type="button" data-mf="free">只选免费</button>
+        <span class="spacer" style="margin-left:auto"></span>
+        <span class="tag" id="m-count">已选 0 / 0</span>
+      </div>
+
+      <div class="mgrid" id="models">加载中…</div>
+    </section>
+
+    <!-- ④ 局域网共享 -->
+    <section class="card" aria-labelledby="h-lan">
+      <div class="card-head">
+        <h2 id="h-lan">局域网共享</h2>
+        <span class="spacer"></span>
+        <div class="seg" role="group" aria-label="局域网共享开关">
+          <button type="button" id="lan-off">关闭</button>
+          <button type="button" id="lan-on">开启</button>
+        </div>
+      </div>
+
+      <p class="hint" id="lan-note" style="margin-bottom:10px">开关 / 密钥写入 Magpie 配置；若局域网仍连不上，请重启 Magpie 使监听地址生效。</p>
+
+      <div class="stack">
+        <div class="field-block">
+          <span class="label">LAN 地址（OpenAI 兼容）</span>
+          <div class="line">
+            <span class="url-box" id="lan-url">…</span>
+            <div class="acts">
+              <button class="btn act" type="button" data-copy>
+                <svg class="i" aria-hidden="true"><use href="#i-copy"></use></svg>复制地址
+              </button>
+              <button class="btn act" type="button" data-refresh="state">
+                <svg class="i" aria-hidden="true"><use href="#i-reload"></use></svg>刷新地址
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-block">
+          <span class="label">网关密钥</span>
+          <div class="line">
+            <input type="text" id="lan-key-input" readonly aria-label="当前网关密钥（只读）">
+            <div class="acts">
+              <button class="btn act" type="button" data-copy>
+                <svg class="i" aria-hidden="true"><use href="#i-copy"></use></svg>复制密钥
+              </button>
+              <button class="btn act" type="button" id="lan-key-reset">
+                <svg class="i" aria-hidden="true"><use href="#i-reload"></use></svg>重置密钥
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-block">
+          <span class="label">加入链接</span>
+          <div class="line">
+            <span class="url-box" id="lan-join">…</span>
+            <div class="acts">
+              <button class="btn act" type="button" data-copy>
+                <svg class="i" aria-hidden="true"><use href="#i-copy"></use></svg>复制地址
+              </button>
+              <button class="btn act" type="button" data-refresh="state">
+                <svg class="i" aria-hidden="true"><use href="#i-reload"></use></svg>刷新地址
+              </button>
+            </div>
+          </div>
+          <span class="hint" id="lan-join-note"></span>
+        </div>
+
+        <p class="hint" id="lan-allow"></p>
+      </div>
+    </section>
+
+    <!-- ⑤ 日志 -->
+    <section class="card" aria-labelledby="h-logs">
+      <div class="log-toolbar">
+        <h2 id="h-logs">日志</h2>
+        <span class="spacer"></span>
+        <button class="btn" type="button" id="log-clear">
+          <svg class="i" aria-hidden="true"><use href="#i-trash"></use></svg>清空日志
+        </button>
+      </div>
+
+      <p class="hint" style="margin-bottom:8px">最近请求与详细信息（最多 100 条，窗口内可滚动）：来源 IP、请求路径、Token 用量与 User-Agent。</p>
+
+      <div class="stats">
+        <div class="stat"><b id="log-total">0</b><span>最近请求</span></div>
+        <div class="stat"><b id="log-rejected">0</b><span>被拒绝</span></div>
+        <div class="stat"><b id="log-avg">—</b><span>平均耗时</span></div>
+      </div>
+
+      <div class="log" id="recent"></div>
+    </section>
+
+  </main>
+
+  <footer class="foot">Portal Hub · 鹊枢 — 本地控制面板</footer>
 </div>
 
-<!-- ⑤ 日志 -->
-<div class="card">
-  <div class="row log-head">
-    <h2>日志</h2>
-    <button id="log-clear">清空日志</button>
-  </div>
-  <div class="muted" style="margin:-2px 0 10px">最近请求与详细信息（最多 100 条，窗口内可滚动）：来源 IP、请求路径、Token 用量与 User-Agent。</div>
-  <div id="recent" class="log"></div>
-</div>
-
+<!-- 密钥一次性展示弹窗 -->
 <div class="modal-backdrop" id="secret-modal" hidden>
-  <div class="modal">
-    <h3>新密钥</h3>
-    <div class="muted">该密钥仅能被复制一次，关闭后将无法再次查看。请立即复制并妥善保存。</div>
-    <div class="secret-box mono" id="secret-value"></div>
-    <div class="row" style="justify-content:flex-end;margin-top:10px">
-      <button class="primary" id="secret-copy">复制密钥</button>
-      <button id="secret-close">关闭</button>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="secret-title">
+    <h3 id="secret-title">新密钥</h3>
+    <p class="hint">该密钥仅能被复制一次，关闭后将无法再次查看。请立即复制并妥善保存。</p>
+    <div class="secret-box" id="secret-value"></div>
+    <div class="modal-actions">
+      <button class="btn" type="button" id="secret-close">关闭</button>
+      <button class="btn primary" type="button" id="secret-copy">复制密钥</button>
     </div>
-    <div class="muted" id="secret-note" style="margin-top:8px"></div>
+    <p class="hint" id="secret-note" style="margin-top:8px"></p>
   </div>
 </div>
 
-<div class="toast" id="toast"></div>
-
+<div class="modal-backdrop" id="cfModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cfTitle">
+    <h3 id="cfTitle">安装 cloudflared</h3>
+    <p class="hint" id="cfPhase">准备中…</p>
+    <div class="cf-progress" aria-hidden="true"><span id="cfBar"></span></div>
+    <div class="cf-meta" id="cfMeta"></div>
+    <p class="hint" id="cfHint" hidden>安装完成，请重启 Magpie 生效。</p>
+    <div class="modal-actions" id="cfActions" hidden>
+      <button class="btn" type="button" id="cfClose">关闭</button>
+      <button class="btn primary" type="button" id="cfRetry" hidden>重试</button>
+    </div>
+  </div>
 </div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<!-- 内联图标 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-copy" viewBox="0 0 16 16">
+    <rect x="5.5" y="5.5" width="8" height="8" rx="1.6"></rect>
+    <path d="M10.5 5.5V3.2A1.2 1.2 0 0 0 9.3 2H3.2A1.2 1.2 0 0 0 2 3.2v6.1A1.2 1.2 0 0 0 3.2 10.5h2.3"></path>
+  </symbol>
+  <symbol id="i-probe" viewBox="0 0 16 16">
+    <path d="M13 8a5 5 0 1 1-1.6-3.7"></path>
+    <path d="M13 2.8V5.6h-2.8"></path>
+  </symbol>
+  <symbol id="i-reload" viewBox="0 0 16 16">
+    <path d="M2.8 8a5.2 5.2 0 0 1 8.9-3.7"></path>
+    <path d="M13.2 8a5.2 5.2 0 0 1-8.9 3.7"></path>
+    <path d="M11.9 1.9v2.5H9.4"></path>
+    <path d="M4.1 14.1v-2.5h2.5"></path>
+  </symbol>
+  <symbol id="i-key" viewBox="0 0 16 16">
+    <circle cx="5.6" cy="10.4" r="2.6"></circle>
+    <path d="M7.5 8.5 13 3m-2 0h2v2"></path>
+  </symbol>
+  <symbol id="i-trash" viewBox="0 0 16 16">
+    <path d="M3 4.5h10M6 2.8h4M5 4.5l.5 8.2h5L11 4.5"></path>
+  </symbol>
+  <symbol id="i-theme" viewBox="0 0 16 16">
+    <circle cx="8" cy="8" r="3.2"></circle>
+    <path d="M8 1.6v1.4M8 13v1.4M1.6 8H3m10 0h1.4M3.5 3.5l1 1M11.5 11.5l1 1M12.5 3.5l-1 1M4.5 11.5l-1 1"></path>
+  </symbol>
+</svg>
 <script src="/assets/qrcode.js"></script>
 <script>
-const $ = (id) => document.getElementById(id);
-function copy(text, btn) {
-  navigator.clipboard.writeText(text).then(() => {
-    if (!btn) return;
-    const old = btn.textContent; btn.textContent = "已复制";
-    setTimeout(() => btn.textContent = old, 1200);
-  });
-}
-let toastTimer = null;
-function toast(msg) {
-  const el = $("toast");
-  if (!el) return;
-  el.textContent = msg;
-  el.classList.add("show");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("show"), 2500);
-}
-async function copyModelId(id) {
-  try {
-    await navigator.clipboard.writeText(id);
-    toast("已复制模型 ID：" + id);
-  } catch {
-    toast("复制失败，请手动选择：" + id);
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+
+  let toastTimer = null;
+  function toast(msg) {
+    const el = $("toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove("show"); }, 2200);
   }
-}
-let SECRET_TMP = null;
-function showSecret(secret, title) {
-  SECRET_TMP = secret;
-  $("secret-value").textContent = secret;
-  $("secret-note").textContent = "";
-  $("secret-copy").disabled = false;
-  $("secret-copy").textContent = "复制密钥";
-  document.querySelector("#secret-modal h3").textContent = title || "新密钥";
-  $("secret-modal").hidden = false;
-}
-$("secret-copy").onclick = async () => {
-  if (!SECRET_TMP) return;
-  try {
-    await navigator.clipboard.writeText(SECRET_TMP);
-    $("secret-copy").disabled = true;
-    $("secret-copy").textContent = "已复制";
-    $("secret-note").textContent = "已复制。关闭后将无法再次查看。";
-    $("secret-value").textContent = "已复制，密钥已隐藏";
-    SECRET_TMP = null;
-  } catch {
-    $("secret-note").textContent = "复制失败，请手动选中上面的密钥复制。";
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+    });
   }
-};
-$("secret-close").onclick = () => {
-  $("secret-modal").hidden = true;
-  $("secret-value").textContent = "";
-  SECRET_TMP = null;
-};
-function qr(el, text) {
-  try {
-    const q = qrcode(0, "M"); q.addData(text); q.make();
-    el.innerHTML = q.createSvgTag({ cellSize: 3, margin: 0 });
-  } catch (e) { el.textContent = "二维码生成失败"; }
-}
-async function post(path, body) {
-  const r = await fetch(path, { method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(body||{}) });
-  return r.json();
-}
-let MODELS = [], ALLOWED = [], ENFORCE = true;
 
-async function refresh() {
-  const s = await (await fetch("/api/state")).json();
-  const alive = s.tunnel.alive;
-  $("t-dot").className = "dot" + (alive ? " ok" : "");
-  $("t-url").textContent = s.tunnel.url || "尚未获得地址（等待 cloudflared 输出 / 或配置永久域名）";
-  $("t-base").textContent = s.tunnel.url ? s.tunnel.url + "/v1" : "…";
-  $("t-mode").textContent = s.tunnel.permanent ? "永久域名" : "临时隧道";
-  const probeTxt = s.tunnel.lastProbeOk == null ? "—" : (s.tunnel.lastProbeOk ? "通过" : "失败");
-  $("t-meta").textContent = (alive ? "在线" : (s.tunnel.url ? "失联 · 自动重启中" : "启动中")) +
-    " · 重启 " + s.tunnel.restarts + " 次 · 探测 " + probeTxt +
-    " · 反代 " + s.proxy.port + (s.proxy.running ? " 运行中" : " 停止");
-  $("pd-input").value = s.config.permanentDomain || "";
-  if (s.tunnel.url) qr($("t-qr"), s.tunnel.url + "/v1"); else $("t-qr").innerHTML = "";
+  function copyText(text) {
+    if (!text) { toast("没有可复制的内容"); return; }
+    navigator.clipboard.writeText(text).then(function () {
+      toast("已复制到剪贴板");
+    }).catch(function () {
+      toast("复制失败，请手动选中复制");
+    });
+  }
 
-  // LAN
-  const L = s.lan;
-  $("lan-url").textContent = L.lanUrl;
-  $("lan-join").textContent = L.joinUrl;
-  $("lan-key-masked").textContent = L.lanKeyMasked ? "当前：" + L.lanKeyMasked : "未设置";
-  $("lan-state").textContent = L.lanOn ? "已开启" : "已关闭";
-  $("lan-on").className = L.lanOn ? "on" : ""; $("lan-off").className = L.lanOn ? "" : "on";
-  $("lan-note").textContent = "开关/密钥写入 Magpie 配置；若局域网仍连不上，请重启 Magpie 使监听地址生效。";
-  $("lan-join-note").textContent = L.joinPasswordSet ? "加入密码：已设置" : "加入密码：未设置（建议在主设置里配置后再公开加入链接）";
-  $("lan-allow").textContent = L.allowedAddressesNote;
-
-  // keys（客户端分类：图标 + 重命名 + 密钥管理）
-  $("keys").innerHTML = s.keys.map(k => {
-    const ic = k.icon
-      ? '<img class="kicon" src="' + k.icon + '" alt="">'
-      : '<span class="kicon"></span>';
-    return '<tr><td>' + ic + '</td>' +
-      '<td><span class="kname" data-kid="' + k.id + '" style="cursor:pointer" title="点击重命名">' + esc(k.name) + '</span></td>' +
-      '<td class="mono">' + k.masked + '</td><td>' + (k.callCount || 0) + '</td>' +
-      '<td><button data-kicon="' + k.id + '">换图标</button> ' +
-      '<button data-kregen="' + k.id + '">重新生成</button> ' +
-      '<button data-kdel="' + k.id + '">删除</button></td></tr>';
-  }).join("") || '<tr><td colspan="5" class="muted">暂无</td></tr>';
-}
-function esc(s){ return String(s).replace(/[&<>"]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
-
-async function refreshRequests() {
-  const d = await (await fetch("/api/requests")).json();
-  const rows = d.recent || [];
-  $("recent").innerHTML = rows.map(r => {
-    const cls = r.status >= 500 ? "s5" : r.status >= 400 ? "s4" : r.status >= 300 ? "s3" : r.status >= 200 ? "s2" : "";
-    const t = (r.t || "").replace("T", " ").slice(5, 19);
-    const detail = [
-      r.ip ? "IP " + r.ip : "",
-      r.path || "",
-      (r.in || r.out) ? "tokens " + (r.in || 0) + "→" + (r.out || 0) : "",
-      r.ua || "",
-    ].filter(Boolean).join(" · ");
-    return '<div class="logrow"><div class="logline">' +
-      '<span class="lt">' + esc(t) + '</span>' +
-      '<span class="lk">' + esc(r.keyName || "(无效)") + '</span>' +
-      '<span class="lm mono">' + esc(r.model || "") + '</span>' +
-      '<span class="ls st ' + cls + '">' + (r.status || "—") + '</span>' +
-      '<span class="ld">' + ((r.ms || 0) / 1000).toFixed(1) + 's</span>' +
-      '</div><div class="logmeta">' + esc(detail) + '</div></div>';
-  }).join("") || '<div class="muted">暂无请求</div>';
-}
-$("log-clear").onclick = async () => {
-  if (!confirm("清空 Portal Hub 请求日志？此操作不可撤销。")) return;
-  const r = await post("/api/requests/clear", {});
-  if (r.ok) { toast("日志已清空"); refreshRequests(); }
-  else toast("清空失败：" + (r.error || "未知错误"));
-};
-
-async function refreshModels() {
-  const d = await (await fetch("/api/models")).json();
-  MODELS = d.models; ALLOWED = d.allowed; ENFORCE = d.enforceWhitelist;
-  $("enforce").checked = ENFORCE;
-  renderModels();
-}
-function renderModels() {
-  $("models").innerHTML = MODELS.map(m => {
-    const sel = ALLOWED.includes(m.id);
-    const badges = m.badges.map(b => '<span class="badge ' + (b==="免费"?"free":"") + '">' + esc(b) + '</span>').join("");
-    const slash = m.id.indexOf("/");
-    const prov = slash > 0 ? m.id.slice(0, slash + 1) : "";
-    const bare = slash > 0 ? m.id.slice(slash + 1) : m.id;
-    return '<div class="mitem' + (sel?" sel":"") + '" data-mid="' + esc(m.id) + '">' +
-      '<input type="checkbox" ' + (sel?"checked":"") + '>' +
-      '<span class="nm" title="' + esc(m.id) + '"><span class="prov">' + esc(prov) + '</span>' + esc(bare) + '</span>' +
-      '<span class="badges">' + badges + '</span></div>';
-  }).join("") || '<div class="muted">未扫描到模型</div>';
-  for (const el of document.querySelectorAll("[data-mid]")) {
-    el.onclick = (e) => {
-      if (e.target.tagName === "INPUT") return; // 让 checkbox 自己处理
-      toggleModel(el.dataset.mid);
-    };
-    el.oncontextmenu = (e) => {
-      e.preventDefault();
-      copyModelId(el.dataset.mid);
+  /* ---------- 主题 ---------- */
+  const root = document.documentElement;
+  const themeBtn = $("themeBtn");
+  if (themeBtn) {
+    themeBtn.onclick = function () {
+      const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try { localStorage.setItem("ph-theme", next); } catch (e) {}
+      toast(next === "dark" ? "已切换到深色主题" : "已切换到浅色主题");
     };
   }
-  for (const el of document.querySelectorAll('[data-mid] input[type=checkbox]')) {
-    el.onchange = () => toggleModel(el.closest("[data-mid]").dataset.mid);
-  }
-}
-function toggleModel(id) {
-  const i = ALLOWED.indexOf(id);
-  if (i >= 0) ALLOWED.splice(i,1); else ALLOWED.push(id);
-  renderModels();
-}
-for (const b of document.querySelectorAll("[data-mf]")) {
-  b.onclick = () => {
-    const f = b.dataset.mf;
-    if (f === "all") ALLOWED = MODELS.map(m=>m.id);
-    if (f === "none") ALLOWED = [];
-    if (f === "free") ALLOWED = MODELS.filter(m=>m.free).map(m=>m.id);
-    renderModels();
-  };
-}
-$("m-save").onclick = async () => {
-  const r = await post("/api/whitelist", { allowed: ALLOWED, enforceWhitelist: $("enforce").checked });
-  $("m-msg").textContent = r.ok ? "已保存（" + r.allowed.length + " 个）" : "保存失败";
-  setTimeout(()=> $("m-msg").textContent = "", 2000);
-};
 
-// 隧道
-$("pd-save").onclick = async () => {
-  const r = await post("/api/permanent-domain", { domain: $("pd-input").value });
-  refresh();
-};
-$("pd-clear").onclick = async () => {
-  $("pd-input").value = "";
-  await post("/api/permanent-domain", { domain: "" });
-  refresh();
-};
-$("t-probe").onclick = async () => { await post("/api/probe"); refresh(); };
+  /* ---------- cloudflared 一键安装 ---------- */
+  const cfModal = $("cfModal");
+  let cfPollTimer = null;
 
-// keys
-$("k-create").onclick = async () => {
-  const name = $("k-name").value;
-  const r = await post("/api/keys/create", { name });
-  $("k-name").value = "";
-  refresh();
-  if (r.secret) showSecret(r.secret, "新密钥 · " + (r.name || name || ""));
-};
-document.addEventListener("click", async (e) => {
-  const t = e.target;
-  // 客户端重命名（点名字）
-  if (t.classList && t.classList.contains("kname")) {
-    const id = t.dataset.kid, cur = t.textContent;
-    const name = prompt("重命名客户端", cur);
-    if (name && name !== cur) { await post("/api/keys/rename", { id, name }); refresh(); }
-    return;
+  function cfRender(s) {
+    if (!cfModal) return;
+    const done = s.state === "done";
+    const failed = s.state === "error";
+    $("cfPhase").textContent = done ? "安装完成" : failed ? "安装失败" : (s.phase || "安装中…");
+    $("cfBar").style.width = (done ? 100 : (s.percent || 0)) + "%";
+
+    let meta = "";
+    if (done) {
+      meta = "cloudflared " + (s.version || "") + " 已部署";
+    } else if (failed) {
+      meta = s.error || "未知错误";
+    } else {
+      const mb = (s.received || 0) / 1048576;
+      const totalMb = (s.total || 0) / 1048576;
+      meta = totalMb > 0
+        ? mb.toFixed(1) + " / " + totalMb.toFixed(1) + " MB · " + (s.percent || 0) + "%"
+        : mb.toFixed(1) + " MB";
+    }
+    $("cfMeta").textContent = meta;
+    $("cfActions").hidden = !(done || failed);
+    $("cfRetry").hidden = !failed;
+    $("cfHint").hidden = !done;
   }
-  // 客户端换图标
-  if (t.dataset.kicon) {
-    const id = t.dataset.kicon;
-    const input = document.createElement("input");
-    input.type = "file"; input.accept = "image/*";
-    input.onchange = () => {
-      const f = input.files[0]; if (!f) return;
-      const fr = new FileReader();
-      fr.onload = async () => { await post("/api/keys/icon", { id, iconData: fr.result }); refresh(); };
-      fr.readAsDataURL(f);
-    };
-    input.click();
-    return;
+
+  function cfClose() { if (cfModal) cfModal.hidden = true; }
+
+  function cfPoll() {
+    clearInterval(cfPollTimer);
+    cfPollTimer = setInterval(async function () {
+      try {
+        const s = await (await fetch("/api/cloudflared/install/status")).json();
+        cfRender(s);
+        if (s.state === "done" || s.state === "error") {
+          clearInterval(cfPollTimer);
+          cfPollTimer = null;
+          if (s.state === "done") refresh().catch(function () {});
+        }
+      } catch (e) {}
+    }, 500);
   }
-  if (t.dataset.kregen) {
-    if (confirm("重新生成？旧密钥立即失效。")) {
-      const r = await post("/api/keys/regenerate", { id: t.dataset.kregen });
-      refresh();
-      if (r.secret) showSecret(r.secret, "重新生成的密钥");
+
+  async function cfStart() {
+    if (!cfModal) return;
+    cfModal.hidden = false;
+    cfRender({ state: "running", phase: "准备中", percent: 0 });
+    try {
+      const r = await post("/api/cloudflared/install", {});
+      if (!r.ok) {
+        cfRender({ state: "error", error: r.error || "启动失败" });
+        return;
+      }
+      cfPoll();
+    } catch (e) {
+      cfRender({ state: "error", error: String((e && e.message) || e) });
     }
   }
-  if (t.dataset.kdel) { if (confirm("删除此密钥？")) { await post("/api/keys/delete", { id: t.dataset.kdel }); refresh(); } }
-  const ct = t.dataset.copyTarget;
-  if (ct) copy($(ct).textContent, t);
-  if (t.dataset.copySecret === "lan") {
-    const d = await (await fetch("/api/lan/key-secret")).json();
-    if (d.secret) copy(d.secret, t); else alert("未设置网关密钥");
+
+  const cfInstallBtn = $("cfInstall");
+  if (cfInstallBtn) cfInstallBtn.onclick = cfStart;
+
+  const cfUseDomain = $("cfUseDomain");
+  if (cfUseDomain) {
+    cfUseDomain.onclick = function () {
+      const el = $("pd-input");
+      if (!el) return;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.focus();
+      toast("填入永久域名后点「启用永久隧道」");
+    };
   }
-});
 
-// LAN
-$("lan-on").onclick = async () => { await post("/api/lan/enable", { on: true }); refresh(); };
-$("lan-off").onclick = async () => { await post("/api/lan/enable", { on: false }); refresh(); };
-$("lan-key-set").onclick = async () => { await post("/api/lan/key", { key: $("lan-key-input").value }); $("lan-key-input").value = ""; refresh(); };
+  const cfCloseBtn = $("cfClose");
+  if (cfCloseBtn) cfCloseBtn.onclick = cfClose;
+  const cfRetryBtn = $("cfRetry");
+  if (cfRetryBtn) cfRetryBtn.onclick = cfStart;
+  if (cfModal) {
+    cfModal.onclick = function (e) {
+      if (e.target === cfModal && !$("cfActions").hidden) cfClose();
+    };
+  }
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && cfModal && !cfModal.hidden && !$("cfActions").hidden) cfClose();
+  });
 
-refresh(); refreshRequests(); refreshModels();
-setInterval(refresh, 5000);
-setInterval(refreshRequests, 8000);
-</script></body></html>`;
+  /* ---------- 密钥弹窗 ---------- */
+  let SECRET_TMP = null;
+
+  function showSecret(secret, title) {
+    SECRET_TMP = secret;
+    $("secret-value").textContent = secret;
+    $("secret-note").textContent = "";
+    $("secret-copy").disabled = false;
+    $("secret-copy").textContent = "复制密钥";
+    $("secret-title").textContent = title || "新密钥";
+    $("secret-modal").hidden = false;
+  }
+
+  $("secret-copy").onclick = async function () {
+    if (!SECRET_TMP) return;
+    try {
+      await navigator.clipboard.writeText(SECRET_TMP);
+      $("secret-copy").disabled = true;
+      $("secret-copy").textContent = "已复制";
+      $("secret-note").textContent = "已复制。关闭后将无法再次查看。";
+      $("secret-value").textContent = "已复制，密钥已隐藏";
+      SECRET_TMP = null;
+    } catch (e) {
+      $("secret-note").textContent = "复制失败，请手动选中上面的密钥复制。";
+    }
+  };
+
+  $("secret-close").onclick = function () {
+    $("secret-modal").hidden = true;
+    $("secret-value").textContent = "";
+    SECRET_TMP = null;
+  };
+
+  $("secret-modal").onclick = function (e) {
+    if (e.target === $("secret-modal")) $("secret-close").onclick();
+  };
+
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && !$("secret-modal").hidden) $("secret-close").onclick();
+  });
+
+  /* ---------- 工具 ---------- */
+  function qr(el, text) {
+    try {
+      const q = qrcode(0, "M");
+      q.addData(text);
+      q.make();
+      el.innerHTML = q.createSvgTag({ cellSize: 3, margin: 0 });
+    } catch (e) {
+      el.textContent = "二维码生成失败";
+    }
+  }
+
+  async function post(path, body) {
+    const r = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    return r.json();
+  }
+
+  /* ---------- 状态刷新 ---------- */
+  async function refresh() {
+    const s = await (await fetch("/api/state")).json();
+    const alive = !!s.tunnel.alive;
+
+    $("t-dot").className = "dot" + (alive ? " ok" : "");
+    const badge = $("runBadge");
+    if (badge) badge.className = "badge" + (alive ? " ok" : " warn");
+    const runText = $("runText");
+    if (runText) runText.textContent = alive ? "运行中" : "未在线";
+
+    $("t-url").textContent = s.tunnel.url || "尚未获得地址（等待 cloudflared 输出 / 或配置永久域名）";
+    $("t-base").textContent = s.tunnel.url ? s.tunnel.url + "/v1" : "…";
+
+    const permanent = !!(s.tunnel.permanent || s.config.permanentDomain);
+    const modeTag = $("tunnelModeTag");
+    modeTag.textContent = permanent ? "永久隧道" : "临时隧道";
+    modeTag.classList.toggle("accent", permanent);
+    const saveBtn = $("pd-save");
+    if (saveBtn) saveBtn.classList.toggle("primary", permanent);
+
+    const cf = s.cf || {};
+    const cfNotice = $("cfNotice");
+    if (cfNotice) cfNotice.hidden = !(cf.available === false && !permanent);
+
+    // 刷新页面/重开面板时安装仍在进行：把进度弹窗接回来
+    const inst = s.install || {};
+    if (inst.state === "running" && cfModal && cfModal.hidden) {
+      cfModal.hidden = false;
+      cfRender(inst);
+      cfPoll();
+    }
+
+    const probeTxt = s.tunnel.lastProbeOk == null ? "—" : (s.tunnel.lastProbeOk ? "通过" : "失败");
+    $("t-meta").textContent = (alive ? "在线" : (s.tunnel.url ? "失联 · 自动重启中" : "启动中")) +
+      " · 重启 " + s.tunnel.restarts + " 次 · 探测 " + probeTxt +
+      " · 反代 " + s.proxy.port + (s.proxy.running ? " 运行中" : " 停止");
+
+    $("pd-input").value = s.config.permanentDomain || "";
+    if (s.tunnel.url) qr($("t-qr"), s.tunnel.url + "/v1");
+    else $("t-qr").innerHTML = "";
+    const qrWrap = $("t-qr-wrap");
+    if (qrWrap) qrWrap.style.display = s.tunnel.url ? "" : "none";
+
+    const L = s.lan;
+    $("lan-url").textContent = L.lanUrl;
+    $("lan-join").textContent = L.joinUrl;
+    $("lan-on").className = L.lanOn ? "on" : "";
+    $("lan-off").className = L.lanOn ? "" : "on";
+    $("lan-note").textContent = "开关 / 密钥写入 Magpie 配置；若局域网仍连不上，请重启 Magpie 使监听地址生效。";
+    $("lan-join-note").textContent = L.joinPasswordSet
+      ? "加入密码：已设置"
+      : "加入密码：未设置（建议在主设置里配置后再公开加入链接）";
+    $("lan-allow").textContent = L.allowedAddressesNote;
+
+    $("keys").innerHTML = s.keys.map(function (k) {
+      const initial = (k.name || "?").slice(0, 1);
+      const ic = k.icon
+        ? '<img class="kicon" src="' + k.icon + '" alt="">'
+        : '<span class="kicon">' + esc(initial) + '</span>';
+      return '<tr><td>' + ic + '</td>' +
+        '<td><span class="kname" data-kid="' + k.id + '" title="点击重命名">' + esc(k.name) + '</span></td>' +
+        '<td><span class="mono">' + k.masked + '</span></td><td class="num">' + (k.callCount || 0) + '</td>' +
+        '<td class="actions">' +
+        '<button class="btn" type="button" data-kicon="' + k.id + '">换图标</button> ' +
+        '<button class="btn" type="button" data-kregen="' + k.id + '">重新生成</button> ' +
+        '<button class="btn" type="button" data-kdel="' + k.id + '">删除</button></td></tr>';
+    }).join("") || '<tr><td colspan="5" class="muted">暂无</td></tr>';
+  }
+
+  async function refreshRequests() {
+    const d = await (await fetch("/api/requests")).json();
+    const rows = d.recent || [];
+
+    const rejected = rows.filter(function (r) { return (r.status || 0) >= 400; }).length;
+    const totalMs = rows.reduce(function (a, r) { return a + (r.ms || 0); }, 0);
+    $("log-total").textContent = String(rows.length);
+    $("log-rejected").textContent = String(rejected);
+    $("log-avg").textContent = rows.length ? (totalMs / rows.length / 1000).toFixed(1) + "s" : "—";
+
+    $("recent").innerHTML = rows.map(function (r) {
+      const cls = r.status >= 500 ? "s5" : r.status >= 400 ? "s4" : r.status >= 300 ? "s3" : r.status >= 200 ? "s2" : "";
+      const t = (r.t || "").replace("T", " ").slice(5, 19);
+      const detail = [
+        r.ip ? "IP " + r.ip : "",
+        r.path || "",
+        (r.in || r.out) ? "tokens " + (r.in || 0) + "→" + (r.out || 0) : "",
+        r.ua || "",
+      ].filter(Boolean).join(" · ");
+      return '<div class="logrow"><div class="logline">' +
+        '<span class="lt">' + esc(t) + '</span>' +
+        '<span class="lk">' + esc(r.keyName || "(无效)") + '</span>' +
+        '<span class="lm">' + esc(r.model || "") + '</span>' +
+        '<span class="st ' + cls + '">' + (r.status || "—") + '</span>' +
+        '<span class="ld">' + ((r.ms || 0) / 1000).toFixed(1) + 's</span>' +
+        '</div><div class="logmeta">' + esc(detail) + '</div></div>';
+    }).join("") || '<div class="hint" style="padding:12px 0">暂无请求</div>';
+  }
+
+  /* ---------- 模型白名单 ---------- */
+  let MODELS = [];
+  let ALLOWED = [];
+  let ENFORCE = true;
+
+  async function refreshModels() {
+    const d = await (await fetch("/api/models")).json();
+    MODELS = d.models || [];
+    ALLOWED = d.allowed || [];
+    ENFORCE = d.enforceWhitelist;
+    $("enforce").checked = ENFORCE;
+    renderModels();
+  }
+
+  function renderModels() {
+    $("models").innerHTML = MODELS.map(function (m) {
+      const sel = ALLOWED.indexOf(m.id) >= 0;
+      const badges = (m.badges || []).map(function (b) {
+        return '<span class="btag' + (b === "免费" ? " free" : "") + '">' + esc(b) + '</span>';
+      }).join("");
+      const slash = m.id.indexOf("/");
+      const prov = slash > 0 ? m.id.slice(0, slash + 1) : "";
+      const bare = slash > 0 ? m.id.slice(slash + 1) : m.id;
+      return '<div class="mitem' + (sel ? " sel" : "") + '" data-mid="' + esc(m.id) + '">' +
+        '<input type="checkbox" ' + (sel ? "checked" : "") + '>' +
+        '<span class="mname" title="' + esc(m.id) + '"><span class="prov">' + esc(prov) + '</span>' + esc(bare) + '</span>' +
+        '<span class="badges">' + badges + '</span></div>';
+    }).join("") || '<div class="hint">未扫描到模型</div>';
+
+    $("m-count").textContent = "已选 " + ALLOWED.length + " / " + MODELS.length;
+
+    Array.prototype.forEach.call(document.querySelectorAll("[data-mid]"), function (el) {
+      el.onclick = function (e) {
+        if (e.target.tagName === "INPUT") return;
+        toggleModel(el.getAttribute("data-mid"));
+      };
+      el.oncontextmenu = function (e) {
+        e.preventDefault();
+        copyText(el.getAttribute("data-mid"));
+      };
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-mid] input[type=checkbox]"), function (el) {
+      el.onchange = function () {
+        toggleModel(el.closest("[data-mid]").getAttribute("data-mid"));
+      };
+    });
+  }
+
+  function toggleModel(id) {
+    const i = ALLOWED.indexOf(id);
+    if (i >= 0) ALLOWED.splice(i, 1);
+    else ALLOWED.push(id);
+    renderModels();
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll("[data-mf]"), function (b) {
+    b.onclick = function () {
+      const f = b.getAttribute("data-mf");
+      if (f === "all") ALLOWED = MODELS.map(function (m) { return m.id; });
+      if (f === "none") ALLOWED = [];
+      if (f === "free") ALLOWED = MODELS.filter(function (m) { return m.free; }).map(function (m) { return m.id; });
+      renderModels();
+    };
+  });
+
+  $("m-save").onclick = async function () {
+    const r = await post("/api/whitelist", { allowed: ALLOWED, enforceWhitelist: $("enforce").checked });
+    $("m-msg").textContent = r.ok ? "已保存（" + r.allowed.length + " 个）" : "保存失败";
+    setTimeout(function () { $("m-msg").textContent = ""; }, 2000);
+  };
+
+  /* ---------- 隧道 ---------- */
+  $("pd-save").onclick = async function () {
+    const r = await post("/api/permanent-domain", { domain: $("pd-input").value });
+    await refresh();
+    toast(r.note || "已更新");
+  };
+
+  $("pd-clear").onclick = async function () {
+    $("pd-input").value = "";
+    await post("/api/permanent-domain", { domain: "" });
+    await refresh();
+    toast("已切回临时隧道");
+  };
+
+  $("t-probe").onclick = async function () {
+    await post("/api/probe");
+    await refresh();
+  };
+
+  Array.prototype.forEach.call(document.querySelectorAll("[data-refresh]"), function (b) {
+    b.onclick = async function () {
+      try {
+        if (b.getAttribute("data-refresh") === "probe") await post("/api/probe");
+      } catch (e) {}
+      await refresh();
+      toast("已刷新");
+    };
+  });
+
+  /* ---------- 复制地址 / 复制密钥 ---------- */
+  Array.prototype.forEach.call(document.querySelectorAll("[data-copy]"), function (b) {
+    b.onclick = function () {
+      const line = b.closest(".line");
+      const src = line ? line.firstElementChild : null;
+      let text = "";
+      if (src) text = src.tagName === "INPUT" ? src.value : src.textContent;
+      copyText(text);
+    };
+  });
+
+  /* ---------- 固定密钥 ---------- */
+  $("k-create").onclick = async function () {
+    const name = $("k-name").value;
+    const r = await post("/api/keys/create", { name: name });
+    $("k-name").value = "";
+    await refresh();
+    if (r.secret) showSecret(r.secret, "新密钥 · " + (r.name || name || ""));
+  };
+
+  document.addEventListener("click", async function (e) {
+    const t = e.target;
+
+    if (t.classList && t.classList.contains("kname")) {
+      const id = t.getAttribute("data-kid");
+      const cur = t.textContent;
+      const name = prompt("重命名客户端", cur);
+      if (name && name !== cur) {
+        await post("/api/keys/rename", { id: id, name: name });
+        await refresh();
+      }
+      return;
+    }
+
+    if (t.getAttribute("data-kicon")) {
+      const id = t.getAttribute("data-kicon");
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = "image/*";
+      input.onchange = function () {
+        const f = input.files[0];
+        if (!f) return;
+        const fr = new FileReader();
+        fr.onload = async function () {
+          await post("/api/keys/icon", { id: id, iconData: fr.result });
+          await refresh();
+        };
+        fr.readAsDataURL(f);
+      };
+      input.click();
+      return;
+    }
+
+    if (t.getAttribute("data-kregen")) {
+      if (confirm("重新生成？旧密钥立即失效。")) {
+        const r = await post("/api/keys/regenerate", { id: t.getAttribute("data-kregen") });
+        await refresh();
+        if (r.secret) showSecret(r.secret, "重新生成的密钥");
+      }
+    }
+
+    if (t.getAttribute("data-kdel")) {
+      if (confirm("删除此密钥？")) {
+        await post("/api/keys/delete", { id: t.getAttribute("data-kdel") });
+        await refresh();
+      }
+    }
+  });
+
+  /* ---------- 局域网 ---------- */
+  $("lan-on").onclick = async function () {
+    await post("/api/lan/enable", { on: true });
+    await refresh();
+  };
+
+  $("lan-off").onclick = async function () {
+    await post("/api/lan/enable", { on: false });
+    await refresh();
+  };
+
+  async function loadLanSecret() {
+    try {
+      const d = await (await fetch("/api/lan/key-secret")).json();
+      $("lan-key-input").value = d.secret || "";
+    } catch (e) {}
+  }
+
+  $("lan-key-reset").onclick = async function () {
+    await post("/api/lan/key", { key: "" });
+    await loadLanSecret();
+    await refresh();
+    toast("网关密钥已重置");
+  };
+
+  /* ---------- 日志 ---------- */
+  $("log-clear").onclick = async function () {
+    if (!confirm("清空 Portal Hub 请求日志？此操作不可撤销。")) return;
+    const r = await post("/api/requests/clear", {});
+    if (r.ok) {
+      toast("日志已清空");
+      await refreshRequests();
+    } else {
+      toast("清空失败：" + (r.error || "未知错误"));
+    }
+  };
+
+  /* ---------- 启动 ---------- */
+  refresh().catch(function () {});
+  refreshRequests().catch(function () {});
+  refreshModels().catch(function () {});
+  loadLanSecret();
+
+  setInterval(function () { refresh().catch(function () {}); }, 5000);
+  setInterval(function () { refreshRequests().catch(function () {}); }, 8000);
+})();
+</script>
+</body>
+</html>`;
 }
 
 // ---------- 启动 ----------
