@@ -19,7 +19,8 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 
-import { tunnelState, saveTunnelState, rawProbe, PROXY_PORT, stopTunnel, cfStatus, CF_INSTALL_PATH, CF_PROXY } from "./tunnel.mjs";
+import { tunnelState, saveTunnelState, rawProbe, PROXY_PORT, stopTunnel, startTunnel, cfStatus, CF_INSTALL_PATH, CF_PROXY } from "./tunnel.mjs";
+import { startGradioTunnel, startGradioProbe, stopGradioTunnel, gradioStatus } from "./gradio.mjs";
 import { getProxyStatus } from "./proxy.mjs";
 import { loadConfig, saveConfig, scanModels, ctxLabel } from "./models.mjs";
 import { listKeys, createKey, regenerateKey, renameKey, deleteKey, setKeyIcon } from "./keys.mjs";
@@ -268,12 +269,14 @@ async function handleApi(req, res, url) {
       tunnel: {
         url: tunnelState.url, alive: tunnelState.alive, permanent: tunnelState.permanent || cfg.permanentDomain,
         restarts: tunnelState.restarts, lastProbeOk: tunnelState.lastProbeOk, lastChange: tunnelState.lastChange,
+        mode: cfg.tunnelMode,
       },
       proxy: getProxyStatus(),
       cf: cfStatus(),
       install: cfSnapshot(),
+      gradio: gradioStatus(),
       lan: getLanStatus(),
-      config: { permanentDomain: cfg.permanentDomain, enforceWhitelist: cfg.enforceWhitelist },
+      config: { permanentDomain: cfg.permanentDomain, enforceWhitelist: cfg.enforceWhitelist, tunnelMode: cfg.tunnelMode },
       keys: listKeys(),
     });
   }
@@ -312,22 +315,46 @@ async function handleApi(req, res, url) {
     const domain = (body.domain || "").trim().replace(/\/+$/, "");
     const cfg = loadConfig();
     cfg.permanentDomain = domain;
+    cfg.tunnelMode = "auto";
     saveConfig(cfg);
     tunnelState.permanent = domain || null;
     saveTunnelState();
     // 切换模式：填了永久域名 → 停临时隧道、直接激活；清空 → 重拉临时隧道
     if (domain) {
+      stopGradioTunnel();
       await stopTunnel();
       tunnelState.url = domain;
       tunnelState.alive = true;
       saveTunnelState();
     } else {
+      stopGradioTunnel();
       tunnelState.url = null;
       tunnelState.alive = false;
       saveTunnelState();
       // 触发临时隧道重启（通过重新 startTunnel，由 index 持有的 client 不可得，这里用 stop+下轮探测）
     }
     return json(res, { ok: true, permanentDomain: domain, note: domain ? "永久域名已激活" : "已切回临时域名模式，隧道将自动重启" });
+  }
+
+  // 实验性 Gradio 临时隧道（可选）
+  if (method === "POST" && p === "/api/tunnel/gradio") {
+    const cfg = loadConfig();
+    cfg.tunnelMode = "gradio";
+    saveConfig(cfg);
+    try { await stopTunnel(); } catch (e) {}
+    stopGradioTunnel();
+    startGradioTunnel(null);
+    startGradioProbe();
+    return json(res, { ok: true, mode: "gradio", gradio: gradioStatus() });
+  }
+  if (method === "POST" && p === "/api/tunnel/auto") {
+    const cfg = loadConfig();
+    cfg.tunnelMode = "auto";
+    saveConfig(cfg);
+    stopGradioTunnel();
+    tunnelState.permanent = cfg.permanentDomain || null;
+    startTunnel(null);
+    return json(res, { ok: true, mode: "auto" });
   }
 
   // 最近请求
@@ -388,11 +415,15 @@ async function handleApi(req, res, url) {
 
   // 立即探测隧道
   if (method === "POST" && p === "/api/probe") {
-    const target = tunnelState.url ? `${tunnelState.url}/v1/models` : null;
+    const cfg = loadConfig();
+    const url = cfg.tunnelMode === "gradio" ? gradioStatus().url : tunnelState.url;
+    const target = url ? `${url}/v1/models` : null;
     const r = target ? await rawProbe(target) : { alive: false, reason: "无地址" };
-    tunnelState.lastProbe = Date.now();
-    tunnelState.lastProbeOk = r.alive;
-    saveTunnelState();
+    if (cfg.tunnelMode !== "gradio") {
+      tunnelState.lastProbe = Date.now();
+      tunnelState.lastProbeOk = r.alive;
+      saveTunnelState();
+    }
     return json(res, r);
   }
 
@@ -938,6 +969,12 @@ input[type="checkbox"] {
 
 .chip:hover { background: var(--pill); }
 
+.chip.on {
+  background: var(--mark);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 /* ---------- 隧道 ---------- */
 .tunnel-grid {
   display: grid;
@@ -1232,6 +1269,14 @@ input[type="checkbox"] {
 /* hidden 属性是 UA 样式，会被上面的 display:flex / .btn 的 display 覆盖 */
 .modal-actions[hidden], .btn[hidden] { display: none; }
 
+.limit-list {
+  margin: 10px 0 0;
+  padding-left: 20px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 1.8;
+}
+
 .toast {
   position: fixed;
   left: 50%;
@@ -1363,6 +1408,16 @@ input[type="checkbox"] {
               </div>
             </div>
           </div>
+
+          <div class="field-block">
+            <span class="label">实验隧道</span>
+            <div class="line">
+              <span class="hint">经 Gradio 公共中继（gradio.live），地址随机、约1周失效、可能被限流，仅作临时备用。</span>
+              <div class="acts">
+                <button class="btn" type="button" id="gradioToggle">启用 Gradio 隧道</button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="qr-wrap" id="t-qr-wrap">
@@ -1375,7 +1430,7 @@ input[type="checkbox"] {
     <section class="card" aria-labelledby="h-keys">
       <div class="card-head">
         <h2 id="h-keys">固定密钥</h2>
-        <span class="muted" style="font-size:11px">每个密钥 = 一个客户端身份</span>
+        <span class="muted" style="font-size:11px">每个密钥=一个客户端身份</span>
       </div>
 
       <div class="row" style="margin-bottom:10px">
@@ -1385,7 +1440,7 @@ input[type="checkbox"] {
         </button>
       </div>
 
-      <p class="hint" style="margin-bottom:8px">密钥仅在创建 / 重新生成时显示一次；列表只显示头尾掩码，重新生成会使旧密钥立即失效。</p>
+      <p class="hint" style="margin-bottom:8px">密钥仅在创建/重新生成时显示一次；列表只显示头尾掩码，重新生成会使旧密钥立即失效。</p>
 
       <div class="table-wrap">
         <table class="tbl" id="keys-table">
@@ -1429,8 +1484,9 @@ input[type="checkbox"] {
         <button class="chip" type="button" data-mf="all">全选</button>
         <button class="chip" type="button" data-mf="none">全不选</button>
         <button class="chip" type="button" data-mf="free">只选免费</button>
+        <button class="chip" type="button" id="m-only">仅所选</button>
         <span class="spacer" style="margin-left:auto"></span>
-        <span class="tag" id="m-count">已选 0 / 0</span>
+        <span class="tag" id="m-count">已选 0/0</span>
       </div>
 
       <div class="mgrid" id="models">加载中…</div>
@@ -1447,7 +1503,7 @@ input[type="checkbox"] {
         </div>
       </div>
 
-      <p class="hint" id="lan-note" style="margin-bottom:10px">开关 / 密钥写入 Magpie 配置；若局域网仍连不上，请重启 Magpie 使监听地址生效。</p>
+      <p class="hint" id="lan-note" style="margin-bottom:10px">开关/密钥写入 Magpie 配置；若局域网仍连不上，请重启 Magpie 使监听地址生效。</p>
 
       <div class="stack">
         <div class="field-block">
@@ -1550,6 +1606,23 @@ input[type="checkbox"] {
     <div class="modal-actions" id="cfActions" hidden>
       <button class="btn" type="button" id="cfClose">关闭</button>
       <button class="btn primary" type="button" id="cfRetry" hidden>重试</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="gradio-modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="gradio-title">
+    <h3 id="gradio-title">启用 Gradio 实验隧道？</h3>
+    <p class="hint">该隧道仅用于临时测试，启用前请确认以下限制：</p>
+    <ul class="limit-list">
+      <li>地址随机，每次重连都会变化；</li>
+      <li>约1周后失效；</li>
+      <li>请求经 Gradio/Hugging Face 第三方中继；</li>
+      <li>多次创建隧道会触发限流（HTTP 503）。</li>
+    </ul>
+    <div class="modal-actions">
+      <button class="btn" type="button" id="gradio-cancel">取消</button>
+      <button class="btn primary" type="button" id="gradio-confirm">仍要启用</button>
     </div>
   </div>
 </div>
@@ -1780,9 +1853,18 @@ input[type="checkbox"] {
   }
 
   /* ---------- 状态刷新 ---------- */
+  let currentTunnelMode = "auto";
+
   async function refresh() {
     const s = await (await fetch("/api/state")).json();
-    const alive = !!s.tunnel.alive;
+    const mode = s.tunnel.mode || "auto";
+    const g = s.gradio || {};
+    const isGradio = mode === "gradio";
+    const activeUrl = isGradio ? g.url : s.tunnel.url;
+    const alive = isGradio ? !!g.alive : !!s.tunnel.alive;
+    const restarts = isGradio ? (g.restarts || 0) : s.tunnel.restarts;
+    const probeOk = isGradio ? g.lastProbeOk : s.tunnel.lastProbeOk;
+    currentTunnelMode = mode;
 
     $("t-dot").className = "dot" + (alive ? " ok" : "");
     const badge = $("runBadge");
@@ -1790,19 +1872,22 @@ input[type="checkbox"] {
     const runText = $("runText");
     if (runText) runText.textContent = alive ? "运行中" : "未在线";
 
-    $("t-url").textContent = s.tunnel.url || "尚未获得地址（等待 cloudflared 输出 / 或配置永久域名）";
-    $("t-base").textContent = s.tunnel.url ? s.tunnel.url + "/v1" : "…";
+    $("t-url").textContent = activeUrl || (isGradio ? "Gradio 隧道连接中…" : "尚未获得地址（等待 cloudflared 输出 / 或配置永久域名）");
+    $("t-base").textContent = activeUrl ? activeUrl + "/v1" : "…";
 
     const permanent = !!(s.tunnel.permanent || s.config.permanentDomain);
     const modeTag = $("tunnelModeTag");
-    modeTag.textContent = permanent ? "永久隧道" : "临时隧道";
-    modeTag.classList.toggle("accent", permanent);
+    modeTag.textContent = isGradio ? "Gradio 隧道" : permanent ? "永久隧道" : "临时隧道";
+    modeTag.classList.toggle("accent", permanent || isGradio);
     const saveBtn = $("pd-save");
-    if (saveBtn) saveBtn.classList.toggle("primary", permanent);
+    if (saveBtn) saveBtn.classList.toggle("primary", permanent && !isGradio);
+
+    const gradioBtn = $("gradioToggle");
+    if (gradioBtn) gradioBtn.textContent = isGradio ? "切回自动隧道" : "启用 Gradio 隧道";
 
     const cf = s.cf || {};
     const cfNotice = $("cfNotice");
-    if (cfNotice) cfNotice.hidden = !(cf.available === false && !permanent);
+    if (cfNotice) cfNotice.hidden = !(cf.available === false && !permanent && !isGradio);
 
     // 刷新页面/重开面板时安装仍在进行：把进度弹窗接回来
     const inst = s.install || {};
@@ -1812,23 +1897,26 @@ input[type="checkbox"] {
       cfPoll();
     }
 
-    const probeTxt = s.tunnel.lastProbeOk == null ? "—" : (s.tunnel.lastProbeOk ? "通过" : "失败");
-    $("t-meta").textContent = (alive ? "在线" : (s.tunnel.url ? "失联 · 自动重启中" : "启动中")) +
-      " · 重启 " + s.tunnel.restarts + " 次 · 探测 " + probeTxt +
+    const probeTxt = probeOk == null ? "—" : (probeOk ? "通过" : "失败");
+    let meta = (alive ? "在线" : (activeUrl ? "失联 · 自动重启中" : "启动中")) +
+      " · 重启 " + restarts + " 次 · 探测 " + probeTxt +
       " · 反代 " + s.proxy.port + (s.proxy.running ? " 运行中" : " 停止");
+    if (isGradio) meta = "Gradio · " + meta.slice(meta.indexOf("· 重启") + 2);
+    if (isGradio && g.error && !alive) meta += " · " + g.error;
+    $("t-meta").textContent = meta;
 
     $("pd-input").value = s.config.permanentDomain || "";
-    if (s.tunnel.url) qr($("t-qr"), s.tunnel.url + "/v1");
+    if (activeUrl) qr($("t-qr"), activeUrl + "/v1");
     else $("t-qr").innerHTML = "";
     const qrWrap = $("t-qr-wrap");
-    if (qrWrap) qrWrap.style.display = s.tunnel.url ? "" : "none";
+    if (qrWrap) qrWrap.style.display = activeUrl ? "" : "none";
 
     const L = s.lan;
     $("lan-url").textContent = L.lanUrl;
     $("lan-join").textContent = L.joinUrl;
     $("lan-on").className = L.lanOn ? "on" : "";
     $("lan-off").className = L.lanOn ? "" : "on";
-    $("lan-note").textContent = "开关 / 密钥写入 Magpie 配置；若局域网仍连不上，请重启 Magpie 使监听地址生效。";
+    $("lan-note").textContent = "开关/密钥写入 Magpie 配置；若局域网仍连不上，请重启 Magpie 使监听地址生效。";
     $("lan-join-note").textContent = L.joinPasswordSet
       ? "加入密码：已设置"
       : "加入密码：未设置（建议在主设置里配置后再公开加入链接）";
@@ -1882,6 +1970,7 @@ input[type="checkbox"] {
   let MODELS = [];
   let ALLOWED = [];
   let ENFORCE = true;
+  let ONLY_SELECTED = false;
 
   async function refreshModels() {
     const d = await (await fetch("/api/models")).json();
@@ -1893,7 +1982,8 @@ input[type="checkbox"] {
   }
 
   function renderModels() {
-    $("models").innerHTML = MODELS.map(function (m) {
+    const list = ONLY_SELECTED ? MODELS.filter(function (m) { return ALLOWED.indexOf(m.id) >= 0; }) : MODELS;
+    $("models").innerHTML = list.map(function (m) {
       const sel = ALLOWED.indexOf(m.id) >= 0;
       const badges = (m.badges || []).map(function (b) {
         return '<span class="btag' + (b === "免费" ? " free" : "") + '">' + esc(b) + '</span>';
@@ -1905,9 +1995,11 @@ input[type="checkbox"] {
         '<input type="checkbox" ' + (sel ? "checked" : "") + '>' +
         '<span class="mname" title="' + esc(m.id) + '"><span class="prov">' + esc(prov) + '</span>' + esc(bare) + '</span>' +
         '<span class="badges">' + badges + '</span></div>';
-    }).join("") || '<div class="hint">未扫描到模型</div>';
+    }).join("") || '<div class="hint">' + (ONLY_SELECTED ? "尚未选择任何模型" : "未扫描到模型") + '</div>';
 
-    $("m-count").textContent = "已选 " + ALLOWED.length + " / " + MODELS.length;
+    $("m-count").textContent = (ONLY_SELECTED ? "仅所选 " : "已选 ") + ALLOWED.length + "/" + MODELS.length;
+    const onlyBtn = $("m-only");
+    if (onlyBtn) onlyBtn.classList.toggle("on", ONLY_SELECTED);
 
     Array.prototype.forEach.call(document.querySelectorAll("[data-mid]"), function (el) {
       el.onclick = function (e) {
@@ -1942,6 +2034,14 @@ input[type="checkbox"] {
       renderModels();
     };
   });
+
+  const onlySelectedBtn = $("m-only");
+  if (onlySelectedBtn) {
+    onlySelectedBtn.onclick = function () {
+      ONLY_SELECTED = !ONLY_SELECTED;
+      renderModels();
+    };
+  }
 
   $("m-save").onclick = async function () {
     const r = await post("/api/whitelist", { allowed: ALLOWED, enforceWhitelist: $("enforce").checked });
@@ -2083,6 +2183,64 @@ input[type="checkbox"] {
       toast("清空失败：" + (r.error || "未知错误"));
     }
   };
+
+  /* ---------- Gradio 实验隧道（可选） ---------- */
+  const gradioToggleBtn = $("gradioToggle");
+  const gradioModal = $("gradio-modal");
+
+  function closeGradioModal() {
+    if (gradioModal) gradioModal.hidden = true;
+  }
+
+  async function enableGradioTunnel() {
+    try {
+      toast("正在启动 Gradio 隧道…");
+      await post("/api/tunnel/gradio", {});
+      await refresh();
+    } catch (e) {
+      toast("切换失败：" + String((e && e.message) || e));
+    }
+  }
+
+  if (gradioToggleBtn) {
+    gradioToggleBtn.onclick = async function () {
+      try {
+        if (currentTunnelMode === "gradio") {
+          await post("/api/tunnel/auto", {});
+          toast("已切回自动隧道");
+          await refresh();
+          return;
+        }
+        if (gradioModal) {
+          gradioModal.hidden = false;
+          return;
+        }
+        await enableGradioTunnel();
+      } catch (e) {
+        toast("切换失败：" + String((e && e.message) || e));
+      }
+    };
+  }
+
+  const gradioCancelBtn = $("gradio-cancel");
+  if (gradioCancelBtn) gradioCancelBtn.onclick = closeGradioModal;
+
+  const gradioConfirmBtn = $("gradio-confirm");
+  if (gradioConfirmBtn) {
+    gradioConfirmBtn.onclick = async function () {
+      closeGradioModal();
+      await enableGradioTunnel();
+    };
+  }
+
+  if (gradioModal) {
+    gradioModal.onclick = function (e) {
+      if (e.target === gradioModal) closeGradioModal();
+    };
+  }
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && gradioModal && !gradioModal.hidden) closeGradioModal();
+  });
 
   /* ---------- 启动 ---------- */
   refresh().catch(function () {});

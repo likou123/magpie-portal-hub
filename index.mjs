@@ -16,6 +16,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { startTunnel, startHealthProbe, loadTunnelState, tunnelState, saveTunnelState, stopTunnel, log, disposeTunnel } from "./tunnel.mjs";
+import { startGradioTunnel, startGradioProbe, disposeGradio } from "./gradio.mjs";
 import { startProxy, stopProxy } from "./proxy.mjs";
 import { startPanel, panelState, openPanelNow, panelUrl } from "./panel.mjs";
 import { loadConfig, saveConfig, scanModels, setOptionsSource } from "./models.mjs";
@@ -109,6 +110,7 @@ function safe(label, fn) {
 
 export async function PortalHubPlugin(input = {}, _options = {}) {
   let degraded = false;
+  let tunnelMode = "auto";
   try {
     const client = input?.client;
 
@@ -117,8 +119,9 @@ export async function PortalHubPlugin(input = {}, _options = {}) {
     // 永久域名从配置注入隧道状态（配置读失败也不影响主流程）
     safe("loadConfig", () => {
       const cfg = loadConfig();
+      tunnelMode = cfg.tunnelMode === "gradio" ? "gradio" : "auto";
       if (cfg.permanentDomain && !tunnelState.permanent) tunnelState.permanent = cfg.permanentDomain;
-      log(`插件加载（永久域名=${tunnelState.permanent || "无"}, 白名单=${cfg.allowedModels.length} 模型, 强制=${cfg.enforceWhitelist}）`);
+      log(`插件加载（隧道模式=${tunnelMode}, 永久域名=${tunnelState.permanent || "无"}, 白名单=${cfg.allowedModels.length} 模型, 强制=${cfg.enforceWhitelist}）`);
     });
 
     // Magpie 原生开关的来源（供应商卡片 → Plugin options）；运行时每次读，改了立即生效
@@ -127,8 +130,13 @@ export async function PortalHubPlugin(input = {}, _options = {}) {
     // 启动序列：每个子系统独立降级（红线 S6）
     if (!safe("startProxy", () => startProxy())) degraded = true;
     if (!safe("ensureDefaultKey", () => ensureDefaultKey())) degraded = true;
-    if (!safe("startTunnel", () => startTunnel(client))) degraded = true;
-    if (!safe("startHealthProbe", () => startHealthProbe(client))) degraded = true;
+    if (tunnelMode === "gradio") {
+      if (!safe("startGradioTunnel", () => startGradioTunnel(client))) degraded = true;
+      if (!safe("startGradioProbe", () => startGradioProbe())) degraded = true;
+    } else {
+      if (!safe("startTunnel", () => startTunnel(client))) degraded = true;
+      if (!safe("startHealthProbe", () => startHealthProbe(client))) degraded = true;
+    }
     if (!safe("startPanel", () => startPanel(client))) degraded = true;
 
     return {
@@ -144,6 +152,7 @@ export async function PortalHubPlugin(input = {}, _options = {}) {
       dispose() {
         // 卸载钩子（红线 S4/12）：只清自己的定时器，不碰宿主
         try { disposeTunnel(); } catch {}
+        try { disposeGradio(); } catch {}
         try { stopProxy(); } catch {}
       },
       auth: {

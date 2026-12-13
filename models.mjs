@@ -44,6 +44,8 @@ export function loadConfig() {
     permanentDomain: typeof c.permanentDomain === "string" ? c.permanentDomain : "",
     // 是否只允许白名单模型（false = 放行全部，方便初次使用）
     enforceWhitelist: c.enforceWhitelist !== false,
+    // 隧道模式：auto = 永久域名或 cloudflared；gradio = 实验性的 Gradio 临时隧道
+    tunnelMode: c.tunnelMode === "gradio" ? "gradio" : "auto",
   };
 }
 

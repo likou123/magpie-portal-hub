@@ -1,5 +1,14 @@
 # 更新记录
 
+## 1.1.0 — 2026-12-13
+
+**新增 Gradio 实验隧道与「仅所选」筛选**
+
+- 新增（实验）**Gradio 临时隧道**：面板「实验隧道」可切换；地址随机、约1周失效，经 Gradio/Hugging Face 公共中继，仅作临时备用；启用前弹窗确认限制。
+- 供应商列表新增 **仅所选** 筛选，只显示已勾选的模型。
+- `frpc` 自动查找（`PORTAL_HUB_FRPC_BIN` / Gradio 缓存 / PATH），缺失时从 Gradio CDN 下载并按官方 SHA256 校验；可用 `PORTAL_HUB_FRPC_URL` 指定镜像。
+- 隧道模式持久化到 `portal-hub-config.json` 的 `tunnelMode`（`auto` / `gradio`），切换时自动停止另一条隧道。
+
 ## 1.0.0 — 2026-12-11
 
 **首个稳定版**
