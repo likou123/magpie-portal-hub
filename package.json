@@ -6,7 +6,7 @@
   "main": "./index.mjs",
   "files": ["index.mjs", "tunnel.mjs", "models.mjs", "keys.mjs", "proxy.mjs", "requests.mjs", "lan.mjs", "panel.mjs", "gradio.mjs", "README.md", "assets/portal-hub.png", "assets/qrcode.js", "assets/architecture.svg", "assets/usage-card.png"],
   "keywords": ["magpie", "opencode", "plugin", "provider", "cloudflare-tunnel", "lan", "gateway", "portal", "hub"],
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "likou123",
   "repository": {
     "type": "git",
