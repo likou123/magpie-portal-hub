@@ -176,6 +176,14 @@ function optionOn(key) {
   catch { return false; }
 }
 
+// 模型列表是否需要按白名单过滤（反代拦截 /v1/models 时用）。
+// 与 isModelAllowed 保持一致：未强制白名单且无原生开关时，全部放行、不必过滤。
+export function modelListRestricted(cfg = loadConfig()) {
+  if (cfg.enforceWhitelist && cfg.allowedModels.length > 0) return true;
+  if (optionOn("only_free") || optionOn("only_groups")) return true;
+  return false;
+}
+
 // 判断某模型是否放行。网关可能用 `provider/model` 或裸 id，白名单也可能存任一形式。
 // 统一按「去掉 provider 前缀后的裸 id」比对，兼容所有组合。
 // 原生开关（Magpie 供应商卡片 → Plugin options）优先于白名单做进一步收窄：

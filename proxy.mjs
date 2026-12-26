@@ -16,7 +16,7 @@
 import { createServer, request as httpRequest } from "node:http";
 import { PROXY_PORT, log } from "./tunnel.mjs";
 import { validateKey } from "./keys.mjs";
-import { isModelAllowed } from "./models.mjs";
+import { isModelAllowed, modelListRestricted } from "./models.mjs";
 import { recordCall } from "./requests.mjs";
 
 const GATEWAY_HOST = "127.0.0.1";
@@ -136,7 +136,29 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // ③ 裸转发到网关 3425
+    // ③ 模型端点：只暴露面板勾选的模型。
+    //    - 列表（/v1/models 等）原样透传会把网关全部模型列给客户端，既难找又等于暴露本机全部能力；
+    //    - 单个模型详情（/v1/models/{id}）对白名单外的模型直接 404，避免探测。
+    const LIST_PATH = /(^|\/)models$/;
+    const DETAIL_PATH = /(^|\/)models\/(.+)$/;
+    if (req.method === "GET" && modelListRestricted()) {
+      if (LIST_PATH.test(url.pathname)) {
+        await handleModelsList(req, res, url, { keyInfo, ua, ip, startedAt });
+        return;
+      }
+      const detail = DETAIL_PATH.exec(url.pathname);
+      if (detail) {
+        let wanted = detail[2];
+        try { wanted = decodeURIComponent(wanted); } catch (e) {}
+        if (!isModelAllowed(wanted)) {
+          recordCall({ keyId: keyInfo.id, keyName: keyInfo.name, model: wanted, status: 404, ms: Date.now() - startedAt, userAgent: ua, ip, path: url.pathname });
+          sendJson(res, 404, { error: { message: `模型 ${wanted} 未在 Portal Hub 白名单中。`, type: "model_not_found" } });
+          return;
+        }
+      }
+    }
+
+    // ④ 裸转发到网关 3425
     //    去掉 portal-hub key 头，换成网关期望的形式（localhost 不强制，但保持干净）
     const fwdHeaders = { ...req.headers };
     delete fwdHeaders["host"];
@@ -159,7 +181,7 @@ async function handleRequest(req, res) {
     const fwdReq = httpRequest(
       { host: GATEWAY_HOST, port: GATEWAY_PORT, method: req.method, path: url.pathname + url.search, headers: fwdHeaders },
       (fwdRes) => {
-        // ④ 流式 pipe 回客户端（SSE 不能缓冲）
+        // ⑤ 流式 pipe 回客户端（SSE 不能缓冲）
         res.writeHead(fwdRes.statusCode || 502, fwdRes.headers);
         fwdRes.pipe(res);
 
@@ -183,6 +205,83 @@ async function handleRequest(req, res) {
     if (bodyBuf.length) fwdReq.write(bodyBuf);
     fwdReq.end();
   }
+}
+
+// 模型列表端点：向上游取列表，只保留白名单内的模型再回给客户端。
+// 逐个用 isModelAllowed 判定，天然叠加「只允许免费 / 只允许路由组」等原生开关。
+async function handleModelsList(req, res, url, ctx) {
+  const { keyInfo, ua, ip, startedAt } = ctx;
+  const fwdHeaders = { ...req.headers };
+  delete fwdHeaders["host"];
+  delete fwdHeaders["content-length"];
+  delete fwdHeaders["transfer-encoding"];
+  delete fwdHeaders["x-api-key"];
+  delete fwdHeaders["x-goog-api-key"];
+  delete fwdHeaders["authorization"];
+  for (const h of ["x-forwarded-for", "x-real-ip", "cf-connecting-ip",
+                   "true-client-ip", "x-client-ip", "forwarded",
+                   "cf-pseudo-ipv4"]) {
+    delete fwdHeaders[h];
+  }
+  fwdHeaders["host"] = `${GATEWAY_HOST}:${GATEWAY_PORT}`;
+  fwdHeaders["accept-encoding"] = "identity";
+
+  let upstream;
+  try {
+    upstream = await new Promise((resolve, reject) => {
+      const fwdReq = httpRequest(
+        { host: GATEWAY_HOST, port: GATEWAY_PORT, method: "GET", path: url.pathname + url.search, headers: fwdHeaders },
+        (fwdRes) => {
+          let body = "";
+          let size = 0;
+          fwdRes.on("data", (c) => {
+            size += c.length;
+            if (size > 5 * 1024 * 1024) { fwdRes.destroy(new Error("模型列表响应过大")); return; }
+            body += c;
+          });
+          fwdRes.on("end", () => resolve({ status: fwdRes.statusCode || 502, body }));
+          fwdRes.on("error", reject);
+        }
+      );
+      fwdReq.setTimeout(10000, () => fwdReq.destroy(new Error("上游超时")));
+      fwdReq.on("error", reject);
+      fwdReq.end();
+    });
+  } catch (e) {
+    log(`获取模型列表失败: ${e?.message}`);
+    recordCall({ keyId: keyInfo.id, keyName: keyInfo.name, model: "", status: 502, ms: Date.now() - startedAt, userAgent: ua, ip, path: url.pathname });
+    sendJson(res, 502, { error: { message: `获取模型列表失败: ${e?.message}`, type: "bad_gateway" } });
+    return;
+  }
+
+  let outBody = upstream.body;
+  let listed = -1;
+  if (upstream.status >= 200 && upstream.status < 300) {
+    try {
+      const j = JSON.parse(upstream.body);
+      if (Array.isArray(j?.data)) {
+        const before = j.data.length;
+        j.data = j.data.filter((m) => {
+          try { return isModelAllowed(m?.id || m?.name || ""); } catch (e) { return false; }
+        });
+        listed = j.data.length;
+        outBody = JSON.stringify(j);
+        log(`模型列表已按白名单过滤: ${before} → ${listed}`);
+      }
+    } catch (e) {
+      // 非 JSON 响应原样透传
+      log(`模型列表解析失败，原样透传: ${e?.message}`);
+    }
+  }
+
+  const headers = { "content-type": "application/json", "content-length": Buffer.byteLength(outBody) };
+  try {
+    res.writeHead(upstream.status, headers);
+    res.end(outBody);
+  } catch (e) {
+    try { log(`返回模型列表失败: ${e?.message}`); } catch (e2) {}
+  }
+  recordCall({ keyId: keyInfo.id, keyName: keyInfo.name, model: "", status: upstream.status, ms: Date.now() - startedAt, userAgent: ua, ip, path: url.pathname });
 }
 
 export function stopProxy() {
